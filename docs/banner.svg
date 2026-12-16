@@ -1,0 +1,17 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="210" viewBox="0 0 1000 210" role="img" aria-labelledby="title">
+  <title id="title">Process Monitor — мониторинг процессов Linux в Telegram</title>
+  <defs>
+    <linearGradient id="bg"><stop stop-color="#0b1628"/><stop offset="1" stop-color="#103649"/></linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse"><path d="M32 0H0V32" fill="none" stroke="#88d5ed" stroke-opacity=".12"/></pattern>
+    <linearGradient id="line"><stop stop-color="#36c8ff"/><stop offset="1" stop-color="#59f5be"/></linearGradient>
+  </defs>
+  <rect width="1000" height="210" rx="20" fill="url(#bg)"/>
+  <rect x="580" y="12" width="396" height="186" fill="url(#grid)"/>
+  <g font-family="DejaVu Sans,Arial,sans-serif">
+    <text x="44" y="51" fill="#67e8d0" font-size="16" letter-spacing="3">LINUX  /  TELEGRAM</text>
+    <text x="40" y="119" fill="#f2f8ff" font-weight="bold" font-size="56">Process Monitor</text>
+    <text x="44" y="163" fill="#c2d7ea" font-size="23">Уведомления о процессах на сервере</text>
+  </g>
+  <path d="M591 118H649L670 90L690 140L725 42L765 170L796 99L811 118H860L879 83L898 118H947" fill="none" stroke="url(#line)" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="947" cy="118" r="15" fill="#59f5be" opacity=".18"/><circle cx="947" cy="118" r="7" fill="#59f5be"/>
+</svg>
