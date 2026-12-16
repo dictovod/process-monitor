@@ -33,3 +33,23 @@ class ProcessCards(unittest.TestCase):
         for part in ("&lt;app&gt;", "a&amp;b", "× 2", "❔"):
             self.assertIn(part, card)
         self.assertNotIn("secret", card)
+
+    def test_file_check(self):
+        import hashlib
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            tmp.write(b"example")
+        try:
+            checksum = hashlib.md5(b"example", usedforsecurity=False).hexdigest()
+            with patch.object(bot.os, "readlink", return_value=tmp.name),                     patch("builtins.open", side_effect=lambda *args: __import__("io").open(tmp.name, "rb")),                     patch.object(bot, "package_record") as record:
+                for value, icon in [(("demo", checksum), "✅"), (("demo", "0"*32), "⚠️"), (None, "❔")]:
+                    record.return_value = value
+                    self.assertIn(icon, bot.verify_executable(1, tmp.name))
+        finally:
+            os.unlink(tmp.name)
+
+    def test_check_command(self):
+        with patch.object(bot, "active_users", {"1"}), patch.object(bot, "send_message") as send,                 patch.object(bot.psutil, "process_iter", return_value=[]):
+            bot.handle_command({"text": "/check", "chat": {"id": 1}})
+            self.assertIn("lightdm", send.call_args.args[1])
+            bot._dispatch_callback("check_login", "1", 42)
+            self.assertEqual(send.call_count, 2)

@@ -5,6 +5,10 @@ Process Monitor Pro — профессиональный Telegram-бот мон�
 """
 
 from html import escape
+import hashlib
+import stat
+from pathlib import Path
+from functools import lru_cache
 import subprocess
 import sys
 import os
@@ -245,6 +249,7 @@ def get_updates(offset: int, timeout: int = 30) -> List[Dict]:
 # ─────────────────────────────────────────────
 def kb_main() -> dict:
     return {"inline_keyboard": [
+        [{"text": "🔎 Проверить службы входа", "callback_data": "check_login"}],
         [{"text": "📊 Статус системы",       "callback_data": "sys_status"}],
         [{"text": "⚙️ Настройки",            "callback_data": "menu_settings"}],
         [{"text": "📋 Управление списками",   "callback_data": "menu_lists"}],
@@ -429,6 +434,93 @@ PROCESS_GUIDE = {
     "Xorg": "Обеспечивает работу графического интерфейса и устройств ввода.",
 }
 
+LOGIN_PROCESSES = ("lightdm", "lightdm-gtk-greeter", "(sd-pam)", "pulseaudio",
+                   "at-spi-bus-launcher", "at-spi2-registryd")
+DPKG_INFO = Path("/var/lib/dpkg/info")
+_package_lock = Lock()
+_package_index = {}
+_index_time = None
+
+
+def package_record(path):
+    # Debian с объединённым /usr может записать /usr/lib/... как /lib/...
+    global _index_time, _package_index
+    with _package_lock:
+        stamp = DPKG_INFO.stat().st_mtime_ns
+        if stamp != _index_time:
+            index = {}
+            for manifest in DPKG_INFO.glob("*.md5sums"):
+                with manifest.open(encoding="utf-8", errors="replace") as stream:
+                    for line in stream:
+                        checksum, sep, filename = line.rstrip("\n").partition("  ")
+                        if sep and not filename.startswith(("usr/share/", "usr/include/", "usr/src/")):
+                            index["/" + filename] = (manifest.stem, checksum)
+            _package_index, _index_time = index, stamp
+        record = _package_index.get(path)
+        if not record and path.startswith(("/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/lib64/")):
+            alias = path[4:]
+            if alias in _package_index and os.path.samefile(alias, path):
+                record = _package_index[alias]
+        return record
+
+
+def file_key(fd):
+    st = os.fstat(fd)
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+@lru_cache(maxsize=256)
+def file_digest(fd, key):
+    digest = hashlib.md5(usedforsecurity=False)
+    with os.fdopen(fd, "rb", closefd=False) as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_executable(pid, path):
+    try:
+        actual = f"/proc/{pid}/exe"
+        if os.readlink(actual) != path or path.endswith(" (deleted)"):
+            return "⚠️ Путь изменился или файл удалён"
+        record = package_record(path)
+        if not record:
+            return "❔ В списках контрольных сумм Debian файла нет"
+        package, expected = record
+        label = f"Пакет · <code>{escape(package)}</code>\n"
+        with open(actual, "rb") as stream:
+            fd = stream.fileno()
+            key = file_key(fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode) or key[2] > 128 * 1024**2:
+                return label + "❔ Проверка пропущена (тип или размер файла)"
+            checksum = file_digest(fd, key)
+            if file_key(fd) != key:
+                return label + "⚠️ Файл изменился во время проверки"
+            if checksum != expected:
+                return label + "⚠️ Файл отличается от версии из пакета"
+            return label + "✅ Контрольная сумма совпадает с локальной записью dpkg"
+    except (OSError, ValueError):
+        return "❔ Процесс завершился или данные для проверки недоступны"
+
+
+def check_login():
+    lines = ["<b>Проверка экрана входа и его служб</b>"]
+    results = defaultdict(set)
+    for proc in psutil.process_iter():
+        try:
+            name = proc.name()
+            if name in LOGIN_PROCESSES:
+                results[name].add(verify_executable(proc.pid, proc.exe()))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    for name in LOGIN_PROCESSES:
+        status = "\n".join(sorted(results[name])) or "Не запущен или недоступен"
+        lines.append(f"<b>{name}</b> · {PROCESS_GUIDE[name]}\n{status}")
+    lines.append("Сравнение с локальными данными dpkg проверяет файл программы. "
+                 "Скрипты, настройки и поведение не проверяются.")
+    return "\n\n".join(lines)
+
+
 def process_hint(info: Dict) -> str:
     name, path = info["name"], info["exe"]
     description = PROCESS_GUIDE.get(name, "В справочнике нет описания. Уточните, какая служба запустила файл.")
@@ -456,6 +548,7 @@ def fmt_process(info: Dict, count: int = 1) -> str:
         f"🔔 <b>{title}</b>{repeat}\n"
         f"{process_hint(info)}\n"
         f"Файл · <code>{path}</code>\n"
+        f"{info.get('verification', 'Проверка не выполнялась')}\n"
         f"Пользователь · <code>{escape(info['username'][:100])}</code> · PID {info['pid']}\n"
         f"Запуск · {info['create_time']}\n"
         f"Процессор {info['cpu']:.1f}% · Память {info['memory_mb']} МиБ"
@@ -464,7 +557,7 @@ def fmt_process(info: Dict, count: int = 1) -> str:
 def process_groups(procs: List[Dict]) -> list:
     groups = defaultdict(list)
     for proc in procs:
-        groups[proc["name"], proc["exe"], proc["username"]].append(proc)
+        groups[proc["name"], proc["exe"], proc["username"], proc.get("verification")].append(proc)
     return list(groups.values())
 
 def fmt_system_status() -> str:
@@ -735,6 +828,11 @@ def handle_command(msg: dict) -> None:
         cmd_start(cid, uname)
     elif cmd == "/stop":
         cmd_stop(cid)
+    elif cmd == "/check":
+        if cid in active_users:
+            send_message(cid, check_login(), markup=kb_main())
+        else:
+            send_message(cid, "Сначала активируйте бота командой /start.")
     elif cmd in ("/status", "/stat"):
         cmd_status(cid)
     elif cmd == "/help":
@@ -768,7 +866,7 @@ def handle_command(msg: dict) -> None:
     else:
         send_message(cid,
             "❓ Неизвестная команда.\n\nДоступные:\n"
-            "/start /stop /status /help /settings\n"
+            "/start /stop /status /check /help /settings\n"
             "/list /whitelist /imask /wmask\n"
             "/quiet /setcpu /setram /history",
             markup=kb_main())
@@ -796,6 +894,8 @@ def _dispatch_callback(cd: str, cid: str, mid: int) -> None:
     if cd == "menu_main":
         send_message(cid, "🏠 <b>Главное меню</b>", markup=kb_main(), edit_id=mid)
 
+    elif cd == "check_login" and cid in active_users:
+        send_message(cid, check_login(), markup=kb_main())
     elif cd == "menu_settings":
         send_message(cid, "⚙️ <b>Настройки мониторинга</b>",
                      markup=kb_settings(cid), edit_id=mid)
@@ -1065,6 +1165,7 @@ def _dispatch_callback(cd: str, cid: str, mid: int) -> None:
             "<b>📖 Основные команды</b>\n\n"
             "/start — активировать бот\n"
             "/stop — отключить уведомления\n"
+            "/check — проверить файлы служб экрана входа\n"
             "/status — RAM, CPU, диск, порты\n"
             "/settings — настройки фильтров\n"
             "/list — игнорируемые процессы\n"
@@ -1189,6 +1290,8 @@ def process_monitor() -> None:
                     if not should_notify(info, cid):
                         continue
                     s = get_settings(cid)
+                    if "verification" not in info:
+                        info["verification"] = verify_executable(info["pid"], info["exe"])
                     if s["track_stats"]:
                         record_stat(info)
                     if s["group_notifications"]:
@@ -1214,7 +1317,7 @@ def process_monitor() -> None:
 # ─────────────────────────────────────────────
 def main() -> None:
     log.info("=" * 55)
-    log.info("🚀  Process Monitor Pro  v2.2")
+    log.info("🚀  Process Monitor Pro  v2.3")
     log.info("=" * 55)
 
     load_all()
