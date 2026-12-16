@@ -53,3 +53,33 @@ class ProcessCards(unittest.TestCase):
             self.assertIn("lightdm", send.call_args.args[1])
             bot._dispatch_callback("check_login", "1", 42)
             self.assertEqual(send.call_count, 2)
+
+class Updates(unittest.TestCase):
+    def test_links_and_version(self):
+        from pathlib import Path
+        self.assertEqual(bot.VERSION, Path(__file__).with_name("VERSION").read_text().strip())
+        self.assertGreater(bot.version_number("2.10.0"), bot.version_number("2.9.9"))
+        with self.assertRaises(ValueError):
+            bot.version_number("<b>2.9.9</b>")
+        self.assertIn(bot.REPO, [b.get("url") for row in bot.kb_main()["inline_keyboard"] for b in row])
+        with patch.object(bot, "send_message") as send:
+            bot._dispatch_callback("menu_about", "1", 42)
+            send.assert_called_once_with("1", bot.about_text(), markup=bot.kb_about(), edit_id=42)
+
+    def test_admin_only_once(self):
+        with tempfile.TemporaryDirectory() as folder,                 patch.object(bot, "UPDATE_STATE", os.path.join(folder, "notice.json")),                 patch.object(bot, "ADMIN_FILE", os.path.join(folder, "admin.json")),                 patch.object(bot, "active_users", {"1", "2"}),                 patch.object(bot, "latest_version", None),                 patch.object(bot.requests, "get") as get, patch.object(bot, "send_message") as send:
+            get.return_value.text = "99.0.0"
+            bot.check_version()
+            send.assert_not_called()
+            bot._save(bot.ADMIN_FILE, 1)
+            get.return_value.text = bot.VERSION
+            bot.check_version()
+            send.assert_not_called()
+            get.return_value.text = "99.0.0"
+            send.return_value = None
+            bot.check_version()
+            send.return_value = 10
+            bot.check_version()
+            bot.check_version()
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_args.args[0], "1")

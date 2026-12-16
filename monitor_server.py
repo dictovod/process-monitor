@@ -247,6 +247,77 @@ def get_updates(offset: int, timeout: int = 30) -> List[Dict]:
 # ─────────────────────────────────────────────
 #  МЕНЮ / КЛАВИАТУРЫ
 # ─────────────────────────────────────────────
+VERSION = "2.4.0"
+REPO = "https://github.com/dictovod/process-monitor"
+VERSION_URL = "https://raw.githubusercontent.com/dictovod/process-monitor/main/VERSION"
+UPDATE_STATE = os.path.join(BASE_DIR, "update_notice.json")
+ADMIN_FILE = os.path.join(BASE_DIR, "update_admin.json")
+latest_version = None
+
+
+def version_number(value):
+    if not re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,6}){2}", value):
+        raise ValueError("Некорректный номер версии")
+    return tuple(map(int, value.split(".")))
+
+
+def kb_about():
+    return {"inline_keyboard": [
+        [{"text": "📦 Исходный код", "url": REPO + "/tree/main"},
+         {"text": "📝 История изменений", "url": REPO + "/blob/main/CHANGELOG.md"}],
+        [{"text": "🐞 Сообщить об ошибке", "url": REPO + "/issues/new"}],
+        [{"text": "⭐ Поддержать проект на GitHub", "url": REPO}],
+        [{"text": "🏠 Главное меню", "callback_data": "menu_main"}],
+    ]}
+
+
+def about_text():
+    latest = latest_version
+    if not latest:
+        status = "Нет свежих данных с GitHub."
+    elif version_number(latest) > version_number(VERSION):
+        status = f"Доступна версия {latest}. Установка вручную."
+    else:
+        status = "На GitHub нет более новой версии."
+    return (
+        f"🛡 <b>Process Monitor {VERSION}</b>\n"
+        "Автор · dictovod\nПлатформа · Linux\n\n"
+        "Бот сообщает о новых процессах, объясняет их назначение "
+        "и сверяет файлы с контрольными суммами пакетов Debian.\n\n"
+        f"{status}\nПроверка обновлений каждые 12 часов."
+    )
+
+
+def check_version():
+    global latest_version
+    response = requests.get(VERSION_URL, timeout=10)
+    response.raise_for_status()
+    value = response.text.strip()
+    newer = version_number(value) > version_number(VERSION)
+    latest_version = value
+    admin = str(_load(ADMIN_FILE, ""))
+    if not newer or not re.fullmatch(r"[1-9][0-9]{0,18}", admin) or admin not in active_users:
+        return
+    notice = {"admin": admin, "version": value}
+    if _load(UPDATE_STATE, {}) == notice:
+        return
+    if send_message(admin, f"📦 Доступен Process Monitor {value}. Установлена версия {VERSION}. "
+                    "Обновление устанавливается вручную.", markup=kb_about()):
+        _save(UPDATE_STATE, notice)
+
+
+def update_checker():
+    global latest_version
+    while not stop_event.is_set():
+        try:
+            check_version()
+            log.info("GitHub version: %s", latest_version)
+        except Exception as exc:
+            latest_version = None
+            log.warning("Проверка обновлений: %s", type(exc).__name__)
+        stop_event.wait(12 * 3600)
+
+
 def kb_main() -> dict:
     return {"inline_keyboard": [
         [{"text": "🔎 Проверить службы входа", "callback_data": "check_login"}],
@@ -257,6 +328,8 @@ def kb_main() -> dict:
         [{"text": "📈 Статистика процессов",  "callback_data": "menu_stats"}],
         [{"text": "📤 Экспорт списков",       "callback_data": "menu_export"}],
         [{"text": "❓ Помощь",                "callback_data": "menu_help"}],
+        [{"text": "🐙 Проект на GitHub", "url": REPO},
+         {"text": "ℹ️ О боте", "callback_data": "menu_about"}],
         [{"text": "🔕 Отключить уведомления", "callback_data": "do_stop"}],
     ]}
 
@@ -828,6 +901,10 @@ def handle_command(msg: dict) -> None:
         cmd_start(cid, uname)
     elif cmd == "/stop":
         cmd_stop(cid)
+    elif cmd == "/about":
+        send_message(cid, about_text(), markup=kb_about())
+    elif cmd == "/menu":
+        send_message(cid, "🏠 <b>Главное меню</b>", markup=kb_main())
     elif cmd == "/check":
         if cid in active_users:
             send_message(cid, check_login(), markup=kb_main())
@@ -866,7 +943,7 @@ def handle_command(msg: dict) -> None:
     else:
         send_message(cid,
             "❓ Неизвестная команда.\n\nДоступные:\n"
-            "/start /stop /status /check /help /settings\n"
+            "/start /stop /menu /about /status /check /help /settings\n"
             "/list /whitelist /imask /wmask\n"
             "/quiet /setcpu /setram /history",
             markup=kb_main())
@@ -894,6 +971,8 @@ def _dispatch_callback(cd: str, cid: str, mid: int) -> None:
     if cd == "menu_main":
         send_message(cid, "🏠 <b>Главное меню</b>", markup=kb_main(), edit_id=mid)
 
+    elif cd == "menu_about":
+        send_message(cid, about_text(), markup=kb_about(), edit_id=mid)
     elif cd == "check_login" and cid in active_users:
         send_message(cid, check_login(), markup=kb_main())
     elif cd == "menu_settings":
@@ -1165,6 +1244,7 @@ def _dispatch_callback(cd: str, cid: str, mid: int) -> None:
             "<b>📖 Основные команды</b>\n\n"
             "/start — активировать бот\n"
             "/stop — отключить уведомления\n"
+            "/menu — главное меню\n/about — версия и ссылки на GitHub\n"
             "/check — проверить файлы служб экрана входа\n"
             "/status — RAM, CPU, диск, порты\n"
             "/settings — настройки фильтров\n"
@@ -1317,7 +1397,7 @@ def process_monitor() -> None:
 # ─────────────────────────────────────────────
 def main() -> None:
     log.info("=" * 55)
-    log.info("🚀  Process Monitor Pro  v2.3")
+    log.info("🚀  Process Monitor Pro  v%s", VERSION)
     log.info("=" * 55)
 
     load_all()
@@ -1330,6 +1410,7 @@ def main() -> None:
     log.info("Процессов при старте: %d", len(known_pids))
 
     threads = [
+        Thread(target=update_checker,      name="UpdateChecker",  daemon=True),
         Thread(target=bot_listener,        name="BotListener",    daemon=True),
         Thread(target=notification_flusher, name="Flusher",        daemon=True),
         Thread(target=process_monitor,     name="ProcessMonitor",  daemon=False),
