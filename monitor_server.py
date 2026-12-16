@@ -4,6 +4,7 @@ Process Monitor Pro — профессиональный Telegram-бот мон�
 Версия 2.3
 """
 
+from html import escape
 import subprocess
 import sys
 import os
@@ -35,7 +36,7 @@ from collections import defaultdict
 # ─────────────────────────────────────────────
 TELEGRAM_TOKEN = "5214842839:AAGLsMzJh_T0g5iih3Q7tSXbBbX_AP4bwF8"
 CHECK_INTERVAL  = 5          # секунд между проверками процессов
-BASE_DIR        = "/root/Desktop/process-monitor"
+BASE_DIR        = os.environ.get("MONITOR_DATA_DIR", "/root/Desktop/process-monitor")
 LOG_FILE        = f"{BASE_DIR}/monitor.log"
 
 # ─── пути к файлам данных ───
@@ -360,36 +361,40 @@ def kb_help() -> dict:
     ]}
 
 def kb_process(name: str) -> dict:
-    safe   = name[:40]
+    if len(name.encode("utf-8")) > 50:
+        return {"inline_keyboard": [[{"text": "🏠 Главное меню", "callback_data": "menu_main"}]]}
+    safe = name
     prefix = _make_prefix(name)
     rows = [
         [
-            {"text": "🔕 В игнор", "callback_data": f"add_ignored_{safe}"},
+            {"text": "🔕 Скрыть имя", "callback_data": f"add_ignored_{safe}"},
             {"text": "⭐ В белый список", "callback_data": f"add_whitelist_{safe}"}
         ]
     ]
-    if prefix != name:
+    if prefix != name and re.fullmatch(r"[A-Za-z0-9_]{4,35}", prefix):
         rows.append([
-            {"text": f"🔇 Маска: {prefix}*", "callback_data": f"add_imask_{prefix}"},
-            {"text": f"✅ Маска WL: {prefix}*", "callback_data": f"add_wmask_{prefix}"}
+            {"text": f"🔇 Скрыть: …{prefix}…", "callback_data": f"add_imask_{prefix}"},
+            {"text": f"⭐ В список: …{prefix}…", "callback_data": f"add_wmask_{prefix}"}
         ])
     rows.append([{"text": "📊 Статистика", "callback_data": f"pstat_{safe}"}])
     rows.append([{"text": "🏠 Главное меню", "callback_data": "menu_main"}])
     return {"inline_keyboard": rows}
 
 def kb_process_compact(name: str) -> dict:
-    safe   = name[:40]
+    if len(name.encode("utf-8")) > 50:
+        return {"inline_keyboard": [[{"text": "🏠 Главное меню", "callback_data": "menu_main"}]]}
+    safe = name
     prefix = _make_prefix(name)
     rows = [
         [
-            {"text": "🔕 В игнор", "callback_data": f"add_ignored_{safe}"},
+            {"text": "🔕 Скрыть имя", "callback_data": f"add_ignored_{safe}"},
             {"text": "⭐ В белый список", "callback_data": f"add_whitelist_{safe}"}
         ]
     ]
-    if prefix != name:
+    if prefix != name and re.fullmatch(r"[A-Za-z0-9_]{4,35}", prefix):
         rows.append([
-            {"text": f"🔇 Маска: {prefix}*", "callback_data": f"add_imask_{prefix}"},
-            {"text": f"✅ Маска WL: {prefix}*", "callback_data": f"add_wmask_{prefix}"}
+            {"text": f"🔇 Скрыть: …{prefix}…", "callback_data": f"add_imask_{prefix}"},
+            {"text": f"⭐ В список: …{prefix}…", "callback_data": f"add_wmask_{prefix}"}
         ])
     rows.append([{"text": "📊 Статистика процесса", "callback_data": f"pstat_{safe}"}])
     return {"inline_keyboard": rows}
@@ -403,34 +408,64 @@ def kb_status() -> dict:
 # ─────────────────────────────────────────────
 #  ФОРМАТИРОВАНИЕ
 # ─────────────────────────────────────────────
-def fmt_process(info: Dict) -> str:
-    # Подсказываем пользователю, какой префикс можно использовать как маску
-    prefix = _make_prefix(info["name"])
-    mask_hint = f"\n💡 <i>Маска для блокировки: <code>{prefix}</code></i>" if prefix != info["name"] else ""
+# Название даёт подсказку о назначении, но не подтверждает подлинность файла.
+PROCESS_GUIDE = {
+    "lightdm": "Управляет графическим входом и запускает рабочий стол.",
+    "lightdm-gtk-greeter": "Показывает окно входа, где выбирают пользователя и вводят пароль.",
+    "(sd-pam)": "Помогает systemd закрыть сеанс PAM после завершения службы.",
+    "pulseaudio": "Управляет звуком приложений и выбором аудиоустройств.",
+    "at-spi-bus-launcher": "Запускает канал связи приложений со средствами доступности.",
+    "at-spi2-registryd": "Передаёт события интерфейса средствам доступности, например экранному диктору.",
+    "systemd": "Запускает службы Linux и следит за их работой.",
+    "sshd": "Принимает удалённые подключения по SSH.",
+    "cron": "Запускает задачи по расписанию.",
+    "crond": "Запускает задачи по расписанию.",
+    "dbus-daemon": "Передаёт сообщения между приложениями и службами.",
+    "nginx": "Обрабатывает веб-запросы или передаёт их другим приложениям.",
+    "dockerd": "Управляет контейнерами Docker.",
+    "containerd": "Управляет запуском и остановкой контейнеров.",
+    "python3": "Выполняет код Python. Назначение зависит от скрипта.",
+    "bash": "Выполняет команды пользователя или сценария оболочки.",
+    "Xorg": "Обеспечивает работу графического интерфейса и устройств ввода.",
+}
+
+def process_hint(info: Dict) -> str:
+    name, path = info["name"], info["exe"]
+    description = PROCESS_GUIDE.get(name, "В справочнике нет описания. Уточните, какая служба запустила файл.")
+    binary = "systemd" if name == "(sd-pam)" else name
+    if not path or path == "N/A":
+        label = "❔ Путь недоступен"
+    elif path.startswith(("/tmp/", "/var/tmp/", "/dev/shm/")):
+        label = "⚠️ Проверьте запуск из временной папки"
+    elif name not in PROCESS_GUIDE:
+        label = "❔ Неизвестное имя"
+    elif path.rsplit("/", 1)[-1] != binary:
+        label = "⚠️ Имя процесса отличается от имени файла"
+    elif not path.startswith(("/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/libexec/",
+                              "/bin/", "/sbin/", "/lib/", "/lib64/")):
+        label = "⚠️ Проверьте расположение файла"
+    else:
+        label = "ℹ️ Знакомое имя в системной папке"
+    return f"{description}\n<i>{label}</i>"
+
+def fmt_process(info: Dict, count: int = 1) -> str:
+    title = escape(info["name"][:120])
+    repeat = f" × {count} (показан один)" if count > 1 else ""
+    path = escape((info["exe"] or "N/A")[:240])
     return (
-        f"🔔 <b>Новый процесс</b>\n"
-        f"📋 <b>Название:</b> <code>{info['name']}</code>\n"
-        f"🆔 <b>PID:</b> {info['pid']}\n"
-        f"👤 <b>Пользователь:</b> {info['username']}\n"
-        f"📅 <b>Время:</b> {info['create_time']}\n"
-        f"⚙️ <b>CPU:</b> {info['cpu']:.1f}%\n"
-        f"💾 <b>RAM:</b> {info['memory_mb']} MB\n"
-        f"📂 <b>Файл:</b> <code>{info['exe'][:200]}</code>\n"
-        f"🖥 <b>Команда:</b> <code>{info['cmdline'][:300]}</code>"
-        f"{mask_hint}"
+        f"🔔 <b>{title}</b>{repeat}\n"
+        f"{process_hint(info)}\n"
+        f"Файл · <code>{path}</code>\n"
+        f"Пользователь · <code>{escape(info['username'][:100])}</code> · PID {info['pid']}\n"
+        f"Запуск · {info['create_time']}\n"
+        f"Процессор {info['cpu']:.1f}% · Память {info['memory_mb']} МиБ"
     )
 
-def fmt_grouped(procs: List[Dict]) -> str:
-    lines = [f"🔔 <b>Новых процессов: {len(procs)}</b>\n"]
-    for p in procs[:15]:
-        lines.append(
-            f"• <b>{p['name']}</b> (PID {p['pid']}) "
-            f"CPU {p['cpu']:.1f}% RAM {p['memory_mb']}MB "
-            f"👤{p['username']}"
-        )
-    if len(procs) > 15:
-        lines.append(f"\n<i>…и ещё {len(procs)-15}</i>")
-    return "\n".join(lines)
+def process_groups(procs: List[Dict]) -> list:
+    groups = defaultdict(list)
+    for proc in procs:
+        groups[proc["name"], proc["exe"], proc["username"]].append(proc)
+    return list(groups.values())
 
 def fmt_system_status() -> str:
     mem  = psutil.virtual_memory()
@@ -517,7 +552,6 @@ def get_proc_info(proc: psutil.Process) -> Optional[Dict]:
                 "pid":        proc.pid,
                 "name":       proc.name(),
                 "exe":        proc.exe() or "N/A",
-                "cmdline":    " ".join(proc.cmdline()) if proc.cmdline() else "N/A",
                 "username":   proc.username(),
                 "create_time":datetime.fromtimestamp(proc.create_time()).strftime("%Y-%m-%d %H:%M:%S"),
                 "status":     proc.status(),
@@ -1125,22 +1159,10 @@ def notification_flusher() -> None:
                         send_message(cid, fmt_process(procs[0]),
                                      markup=kb_process(procs[0]["name"]))
                     else:
-                        send_message(cid, fmt_grouped(procs))
-                        seen: set = set()
-                        for proc in procs:
-                            n = proc["name"]
-                            if n in seen:
-                                continue
-                            seen.add(n)
-                            cnt     = sum(1 for p in procs if p["name"] == n)
-                            cnt_str = " x" + str(cnt) if cnt > 1 else ""
-                            txt = (
-                                "<b>" + n + "</b>" + cnt_str + "\n"
-                                "CPU " + str(round(proc["cpu"], 1)) + "%  "
-                                "RAM " + str(proc["memory_mb"]) + " MB  "
-                                + proc["username"]
-                            )
-                            send_message(cid, txt, markup=kb_process_compact(n))
+                        for group in process_groups(procs):
+                            proc = group[0]
+                            send_message(cid, fmt_process(proc, len(group)),
+                                         markup=kb_process_compact(proc["name"]))
                     pending[cid].clear()
         except Exception as e:
             log.error("Flusher error: %s", e)
