@@ -247,7 +247,7 @@ def get_updates(offset: int, timeout: int = 30) -> List[Dict]:
 # ─────────────────────────────────────────────
 #  МЕНЮ / КЛАВИАТУРЫ
 # ─────────────────────────────────────────────
-VERSION = "2.6.0"
+VERSION = "2.7.0"
 REPO = "https://github.com/dictovod/process-monitor"
 VERSION_URL = "https://raw.githubusercontent.com/dictovod/process-monitor/main/VERSION"
 UPDATE_STATE = os.path.join(BASE_DIR, "update_notice.json")
@@ -447,6 +447,10 @@ def noise_row():
     return [{"text": "Убрать шум", "callback_data": "noise"}]
 
 
+def ssh_noise_file():
+    return str(Path(IGNORED_FILE).with_name("ssh_noise.json"))
+
+
 def remove_noise():
     added, existing = [], []
     for kind, rules, target, path in (
@@ -459,10 +463,14 @@ def remove_noise():
         if not target.issuperset(rules):
             _save(path, sorted(target.union(rules)))
             target.update(rules)
+    enabled = _load(ssh_noise_file(), False) is True
+    if not enabled:
+        _save(ssh_noise_file(), True)
+    (existing if enabled else added).append("• SSH: скрывать разрывы до входа")
     return "\n".join([
         "Убрал шум.", "Добавлено:", *(added or ["—"]),
         "Уже было:", *(existing or ["—"]),
-        "Не скрываю: sshd, sftp-server, bash, sh, python3, acme.sh, systemd-timedated.",
+        "Оставляю успешные и неясные подключения SSH. Не добавляю в игнор: sftp-server, bash, sh, python3, acme.sh, systemd-timedated.",
         "Список общий для всех, кто получает уведомления этого бота.",
     ])
 
@@ -592,6 +600,9 @@ def file_digest(fd, key):
     return digest.hexdigest()
 
 
+VERIFIED_FILE = "✅ Контрольная сумма совпадает с локальной записью dpkg"
+
+
 def verify_executable(pid, path):
     try:
         actual = f"/proc/{pid}/exe"
@@ -612,7 +623,7 @@ def verify_executable(pid, path):
                 return label + "⚠️ Файл изменился во время проверки"
             if checksum != expected:
                 return label + "⚠️ Файл отличается от версии из пакета"
-            return label + "✅ Контрольная сумма совпадает с локальной записью dpkg"
+            return label + VERIFIED_FILE
     except (OSError, ValueError):
         return "❔ Процесс завершился или данные для проверки недоступны"
 
@@ -652,6 +663,10 @@ def process_hint(info: Dict) -> str:
         label = "⚠️ Проверьте расположение файла"
     else:
         label = "ℹ️ Знакомое имя в системной папке"
+    if info.get("ssh_result") == "accepted":
+        description = "🔑 SSH принял данные для входа. Пользователь ниже — владелец процесса."
+    elif info.get("ssh_result") == "unknown":
+        description = "❔ Подключение SSH. Результат входа не удалось подтвердить."
     note = SCENARIO_TEXT.get(info.get("scenario"))
     return f"{description}\n<i>{label}</i>" + ("\n" + note if note else "")
 
@@ -753,7 +768,7 @@ def fmt_process(info: Dict, count: int = 1) -> str:
 def process_groups(procs: List[Dict]) -> list:
     groups = defaultdict(list)
     for proc in procs:
-        groups[proc["name"], proc["exe"], proc["username"], proc.get("verification"), proc.get("scenario")].append(proc)
+        groups[proc["name"], proc["exe"], proc["username"], proc.get("verification"), proc.get("scenario"), proc.get("ssh_result")].append(proc)
     return list(groups.values())
 
 def fmt_system_status() -> str:
@@ -839,6 +854,8 @@ def get_proc_info(proc: psutil.Process) -> Optional[Dict]:
         with proc.oneshot():
             name = proc.name()
             return {
+                "ssh_parent": proc.ppid() if name == "sshd" else None,
+                "ssh_start": proc.create_time() if name == "sshd" else None,
                 "scenario": bash_scenario(proc) if name == "bash" else None,
                 "pid":        proc.pid,
                 "name":       name,
@@ -1512,10 +1529,70 @@ def notification_flusher() -> None:
         except Exception as e:
             log.error("Flusher error: %s", e)
 
+def ssh_journal(since):
+    from systemd import journal
+    reader = journal.Reader()
+    try:
+        reader.this_boot()
+        reader.add_match(_SYSTEMD_UNIT="ssh.service", _COMM="sshd")
+        reader.seek_realtime(datetime.fromtimestamp(since))
+        events = defaultdict(list)
+        for row in reader:
+            message = row.get("MESSAGE", "")
+            if not isinstance(message, str) or not row.get("_PID"):
+                continue
+            if row.get("_EXE") not in (None, "/usr/sbin/sshd"):
+                continue
+            events[int(row["_PID"])].append((row["__REALTIME_TIMESTAMP"].timestamp(), message))
+        return events
+    finally:
+        reader.close()
+
+
+def ssh_outcome(info, events):
+    # Дочерний процесс разделения привилегий пишет в журнал через родителя.
+    pids = [info["pid"]]
+    if info["username"] == "sshd" and info.get("ssh_parent"):
+        pids.append(info["ssh_parent"])
+    messages = [msg for pid in pids for ts, msg in events.get(pid, ())
+                if ts >= info["ssh_start"] - 0.1]
+    if any(m.startswith(("Accepted ", "pam_unix(sshd:session): session opened")) for m in messages):
+        return "accepted"
+    if any(m.endswith(" [preauth]") and m.startswith((
+            "Disconnected from ", "Received disconnect from ", "Connection closed by ",
+            "Connection reset by ", "Disconnecting ", "Timeout before authentication"))
+            for m in messages):
+        return "preauth"
+    return "unknown"
+
+
+def resolve_ssh(waiting, now):
+    if not waiting:
+        return []
+    try:
+        events = ssh_journal(max(now - 120, min(p["ssh_start"] for p in waiting) - 1))
+    except (ImportError, OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+        log.warning("Журнал SSH недоступен: %s", type(exc).__name__)
+        events = None
+    ready, keep = [], []
+    for info in waiting:
+        result = ssh_outcome(info, events or {})
+        if result == "preauth":
+            continue
+        if result == "unknown" and events is not None and now - info["ssh_seen"] < 45:
+            keep.append(info)
+            continue
+        info["ssh_result"] = result
+        ready.append(info)
+    waiting[:] = keep
+    return ready
+
+
 def process_monitor() -> None:
     global known_pids
     log.info("🔍 Process monitor started, known pids: %d", len(known_pids))
     save_counter = 0
+    waiting = []
     while not stop_event.is_set():
         try:
             current   = set()
@@ -1526,10 +1603,22 @@ def process_monitor() -> None:
                     new_procs.append(proc)
             known_pids = current
 
+            ready = []
+            filter_ssh = _load(ssh_noise_file(), False) is True
             for proc in new_procs:
                 info = get_proc_info(proc)
                 if not info:
                     continue
+                if (filter_ssh and info["name"] == "sshd" and info["exe"] == "/usr/sbin/sshd"
+                        and info["username"] in ("root", "sshd")):
+                    info["ssh_seen"] = time.time()
+                    info["verification"] = verify_executable(info["pid"], info["exe"])
+                    if info["verification"].endswith(VERIFIED_FILE):
+                        waiting.append(info)
+                        continue
+                ready.append(info)
+            ready.extend(resolve_ssh(waiting, time.time()))
+            for info in ready:
                 for cid in list(active_users):
                     if not should_notify(info, cid):
                         continue
@@ -1559,6 +1648,53 @@ def process_monitor() -> None:
 # ─────────────────────────────────────────────
 #  ТОЧКА ВХОДА
 # ─────────────────────────────────────────────
+F2B_FILE = Path("/etc/fail2ban/jail.d/process-monitor.local")
+F2B_MARKER = Path(BASE_DIR) / "fail2ban-installed.json"
+
+
+def setup_fail2ban():
+    # Только первичная установка на чистой Debian. Существующее ПО не перенастраиваем.
+    if os.environ.get("MONITOR_AUTO_FAIL2BAN", "1") != "1" or F2B_MARKER.exists():
+        return
+    if sys.platform != "linux" or os.geteuid() != 0:
+        return
+    import platform
+    try:
+        release = platform.freedesktop_os_release()
+        if (release.get("ID"), release.get("VERSION_ID")) != ("debian", "12"):
+            return
+        if (Path("/usr/bin/fail2ban-client").exists() or Path("/etc/fail2ban").exists()
+                or Path("/usr/local/bin/fail2ban-client").exists()):
+            log.info("Fail2ban уже установлен или настроен. Конфигурация сохранена.")
+            return
+        if not Path("/usr/sbin/sshd").exists() or not Path("/run/systemd/system").is_dir():
+            return
+
+        def run(*args):
+            return subprocess.run(args, check=True, timeout=600, text=True, stdout=subprocess.PIPE,
+                                  umask=0o022, env=dict(os.environ, DEBIAN_FRONTEND="noninteractive",
+                                                       NEEDRESTART_MODE="l")).stdout
+
+        ports = re.findall(r"^port ([0-9]+)$", run("/usr/sbin/sshd", "-T"), re.M)
+        if not ports:
+            raise ValueError("Порт SSH не определён")
+        run("/usr/bin/apt-get", "update")
+        config = ("[sshd]\nenabled = true\nbackend = systemd\nbanaction = nftables-multiport\n"
+                  f"port = {','.join(ports)}\nfindtime = 10m\nmaxretry = 5\nbantime = 1h\n")
+        F2B_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        with F2B_FILE.open("x", encoding="utf-8") as file:
+            file.write(config)
+        run("/usr/bin/apt-get", "-y", "--no-remove", "--no-install-recommends", "install",
+            "fail2ban", "python3-systemd", "nftables")
+        run("/usr/bin/fail2ban-client", "-t")
+        run("/usr/bin/systemctl", "enable", "--now", "fail2ban")
+        run("/usr/bin/fail2ban-client", "status", "sshd")
+        _save(str(F2B_MARKER), True)
+        log.info("Fail2ban установлен, защита SSH активна")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        log.error("Не удалось настроить Fail2ban. Проверьте службу и журнал: %s", exc)
+
+
 def main() -> None:
     log.info("=" * 55)
     log.info("🚀  Process Monitor Pro  v%s", VERSION)
@@ -1574,6 +1710,7 @@ def main() -> None:
     log.info("Процессов при старте: %d", len(known_pids))
 
     threads = [
+        Thread(target=setup_fail2ban, name="Fail2banSetup", daemon=True),
         Thread(target=update_checker,      name="UpdateChecker",  daemon=True),
         Thread(target=bot_listener,        name="BotListener",    daemon=True),
         Thread(target=notification_flusher, name="Flusher",        daemon=True),

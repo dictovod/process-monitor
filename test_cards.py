@@ -166,3 +166,38 @@ class ScenarioTests(unittest.TestCase):
                 self.assertEqual(len(bot.process_groups([info, other])), 2)
             self.assertIn(bot.scenario_button(False),
                           bot.kb_process_compact("bash", "netdata_qos")["inline_keyboard"])
+
+class SSHNoiseTests(unittest.TestCase):
+    def test_disconnect_and_retry(self):
+        info = dict(pid=20, username="sshd", ssh_parent=19, ssh_start=100, ssh_seen=101)
+        events = {19: [(102, "Failed password for root")]}
+        self.assertEqual(bot.ssh_outcome(info, events), "unknown")
+        events[19].append((103, "Connection closed by invalid user test [preauth]"))
+        self.assertEqual(bot.ssh_outcome(info, events), "preauth")
+        self.assertEqual(bot.ssh_outcome(dict(info, ssh_start=200), events), "unknown")
+        self.assertEqual(bot.ssh_outcome(dict(info, username="root"), events), "unknown")
+        events[19].append((104, "Accepted publickey for root"))
+        self.assertEqual(bot.ssh_outcome(info, events), "accepted")
+
+    def test_queue(self):
+        waiting = [dict(pid=n, username="root", ssh_start=100, ssh_seen=101) for n in range(3)]
+        events = {0: [(102, "Connection reset by host [preauth]")],
+                  1: [(103, "Accepted publickey for user")]}
+        with patch.object(bot, "ssh_journal", return_value=events):
+            ready = bot.resolve_ssh(waiting, 105)
+            self.assertEqual([p["ssh_result"] for p in ready], ["accepted"])
+            self.assertEqual(len(waiting), 1)
+            self.assertEqual(bot.resolve_ssh(waiting, 146)[0]["ssh_result"], "unknown")
+            self.assertFalse(waiting)
+
+    def test_auto_install(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as folder, patch.object(bot.sys, "platform", "linux"),                 patch.object(bot.os, "geteuid", return_value=0, create=True),                 patch("platform.freedesktop_os_release", return_value={"ID":"debian", "VERSION_ID":"12"}),                 patch.object(bot, "F2B_FILE", Path(folder)/"sshd.local"),                 patch.object(bot, "F2B_MARKER", Path(folder)/"installed"),                 patch.object(Path, "is_dir", return_value=True),                 patch.object(bot.subprocess, "run", return_value=SimpleNamespace(stdout="port 2222\n")) as run:
+            with patch.dict(os.environ, MONITOR_AUTO_FAIL2BAN="0"):
+                bot.setup_fail2ban()
+                run.assert_not_called()
+            with patch.object(Path, "exists", autospec=True, side_effect=lambda p: p.as_posix()=="/usr/sbin/sshd"):
+                bot.setup_fail2ban()
+                self.assertIn("port = 2222", bot.F2B_FILE.read_text())
+                self.assertEqual(run.call_args.args[0][-2:], ("status","sshd"))
