@@ -125,3 +125,44 @@ class NoiseControls(unittest.TestCase):
                     self.assertNotIn("\n", button["text"])
                     self.assertLessEqual(len(button["callback_data"].encode()), 64)
                     self.assertNotIn(name, button["callback_data"])
+
+class ScenarioTests(unittest.TestCase):
+    def test_only_verified_helper(self):
+        from unittest.mock import Mock
+        proc = Mock()
+        proc.cmdline.return_value = ["bash", bot.QOS_SCRIPT, "1"]
+        proc.username.return_value = "netdata"
+        proc.exe.return_value = "/usr/bin/bash"
+        proc.parent.return_value.username.return_value = "netdata"
+        with patch.object(bot, "matches_package", return_value=True) as matches:
+            self.assertEqual(bot.bash_scenario(proc), "netdata_qos")
+            self.assertEqual(matches.call_count, 3)
+            matches.side_effect = [True, True, False]
+            self.assertEqual(bot.bash_scenario(proc), "unverified_qos")
+            proc.username.return_value = "root"
+            self.assertEqual(bot.bash_scenario(proc), "unverified_qos")
+            proc.username.return_value = "netdata"
+            proc.cmdline.return_value = ["bash", "-c", bot.QOS_SCRIPT]
+            self.assertIsNone(bot.bash_scenario(proc))
+            proc.cmdline.return_value = ["bash", "/tmp/example.sh"]
+            self.assertEqual(bot.bash_scenario(proc), "temporary_script")
+            proc.cmdline.side_effect = bot.psutil.AccessDenied()
+            self.assertIsNone(bot.bash_scenario(proc))
+
+    def test_filter_per_chat(self):
+        settings = {cid: bot.DEFAULT_SETTINGS.copy() for cid in ("1", "2")}
+        info = dict(name="bash", username="netdata", exe="/usr/bin/bash",
+                    scenario="netdata_qos", cpu=0, memory_mb=2)
+        with patch.object(bot, "user_settings", settings), patch.object(bot, "active_users", set(settings)),                 patch.object(bot, "_save"), patch.object(bot, "send_message"),                 patch.object(bot.psutil, "process_iter", return_value=[]):
+            self.assertFalse(bot.should_notify(info, "1"))
+            bot._dispatch_callback("qos_show", "1", 42)
+            self.assertTrue(bot.should_notify(info, "1"))
+            self.assertFalse(bot.should_notify(info, "2"))
+            bot._dispatch_callback("qos_hide", "1", 42)
+            self.assertFalse(bot.should_notify(info, "1"))
+            for scenario in (None, "unverified_qos", "temporary_script"):
+                other = dict(info, scenario=scenario)
+                self.assertTrue(bot.should_notify(other, "1"))
+                self.assertEqual(len(bot.process_groups([info, other])), 2)
+            self.assertIn(bot.scenario_button(False),
+                          bot.kb_process_compact("bash", "netdata_qos")["inline_keyboard"])

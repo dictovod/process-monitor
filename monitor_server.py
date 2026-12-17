@@ -247,7 +247,7 @@ def get_updates(offset: int, timeout: int = 30) -> List[Dict]:
 # ─────────────────────────────────────────────
 #  МЕНЮ / КЛАВИАТУРЫ
 # ─────────────────────────────────────────────
-VERSION = "2.5.0"
+VERSION = "2.6.0"
 REPO = "https://github.com/dictovod/process-monitor"
 VERSION_URL = "https://raw.githubusercontent.com/dictovod/process-monitor/main/VERSION"
 UPDATE_STATE = os.path.join(BASE_DIR, "update_notice.json")
@@ -321,6 +321,7 @@ def update_checker():
 def kb_main() -> dict:
     return {"inline_keyboard": [
         noise_row(),
+        [{"text": "🔎 Сценарий Netdata", "callback_data": "scenario"}],
         [{"text": "🔎 Проверить службы входа", "callback_data": "check_login"}],
         [{"text": "📊 Статус системы",       "callback_data": "sys_status"}],
         [{"text": "⚙️ Настройки",            "callback_data": "menu_settings"}],
@@ -474,7 +475,7 @@ def name_id(name):
     return hashlib.sha256(name.encode()).hexdigest()[:20]
 
 
-def kb_process(name: str, compact=False) -> dict:
+def kb_process(name: str, compact=False, scenario=None) -> dict:
     key = name_id(name)
     prefix = _make_prefix(name)
     actions = [("hide", f"Скрыть имя: {name}"),
@@ -485,14 +486,16 @@ def kb_process(name: str, compact=False) -> dict:
     actions.append(("stats", f"Статистика: {name}"))
     rows = [[{"text": button_text(label), "callback_data": f"card:{action}:{key}"}]
             for action, label in actions]
+    if scenario == "netdata_qos":
+        rows.insert(0, scenario_button(False))
     rows.append(noise_row())
     if not compact:
         rows.append([{"text": "🏠 Главное меню", "callback_data": "menu_main"}])
     return {"inline_keyboard": rows}
 
 
-def kb_process_compact(name: str) -> dict:
-    return kb_process(name, compact=True)
+def kb_process_compact(name: str, scenario=None) -> dict:
+    return kb_process(name, compact=True, scenario=scenario)
 
 
 def card_action(data, message):
@@ -649,7 +652,89 @@ def process_hint(info: Dict) -> str:
         label = "⚠️ Проверьте расположение файла"
     else:
         label = "ℹ️ Знакомое имя в системной папке"
-    return f"{description}\n<i>{label}</i>"
+    note = SCENARIO_TEXT.get(info.get("scenario"))
+    return f"{description}\n<i>{label}</i>" + ("\n" + note if note else "")
+
+QOS_SCRIPT = "/usr/lib/netdata/plugins.d/tc-qos-helper.sh"
+SCENARIO_TEXT = {
+    "netdata_qos": "✅ Netdata собирает статистику сетевого трафика. Скрипт tc-qos-helper.sh, Bash и Netdata сверены с пакетами Debian.",
+    "unverified_qos": "⚠️ Запуск tc-qos-helper.sh не прошёл все проверки. Проверьте владельца, родительский процесс и файлы.",
+    "temporary_script": "⚠️ Bash запустил сценарий из временного каталога. Проверьте источник запуска.",
+}
+
+
+def matches_package(pid, descriptor, path, package):
+    actual = f"/proc/{pid}/{descriptor}"
+    if os.readlink(actual) != path:
+        return False
+    record = package_record(path)
+    if not record or record[0].split(":")[0] != package:
+        return False
+    with open(actual, "rb") as stream:
+        fd = stream.fileno()
+        key = file_key(fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode) or key[2] > 128 * 1024**2:
+            return False
+        return (os.path.samestat(os.fstat(fd), os.stat(path))
+                and file_digest(fd, key) == record[1] and key == file_key(fd))
+
+
+def bash_scenario(proc):
+    # Аргументы остаются в памяти только на время проверки.
+    fallback = None
+    try:
+        args = proc.cmdline()
+        if len(args) < 2:
+            return None
+        if args[1] != QOS_SCRIPT:
+            if args[1].startswith(("/tmp/", "/var/tmp/", "/dev/shm/")):
+                return "temporary_script"
+            return None
+        fallback = "unverified_qos"
+        if (proc.username() != "netdata" or proc.exe() != "/usr/bin/bash"
+                or args[0] not in ("bash", "/bin/bash", "/usr/bin/bash")
+                or not (len(args) == 2 or (len(args) == 3 and args[2].isascii() and args[2].isdigit()))):
+            return fallback
+        parent = proc.parent()
+        if (parent and parent.username() == "netdata"
+                and matches_package(parent.pid, "exe", "/usr/sbin/netdata", "netdata-core")
+                and matches_package(proc.pid, "exe", "/usr/bin/bash", "bash")
+                and matches_package(proc.pid, "fd/255", QOS_SCRIPT, "netdata-plugins-bash")
+                and proc.is_running()):
+            return "netdata_qos"
+    except (OSError, ValueError, psutil.Error):
+        pass
+    return fallback
+
+
+def scenario_button(hidden):
+    if hidden:
+        return [{"text": "Показывать этот сценарий", "callback_data": "qos_show"}]
+    return [{"text": "Скрыть только этот сценарий", "callback_data": "qos_hide"}]
+
+
+def scenario_report(cid):
+    hidden = get_settings(cid).get("hide_netdata_qos", True)
+    count = 0
+    failed = 0
+    for proc in psutil.process_iter():
+        try:
+            if proc.name() == "bash":
+                result = bash_scenario(proc)
+                count += result == "netdata_qos"
+                failed += result == "unverified_qos"
+        except psutil.Error:
+            continue
+    status = "скрыты" if hidden else "проходят через обычные фильтры"
+    text = (f"<b>Netdata · tc-qos-helper.sh</b>\n"
+            "Скрипт собирает статистику сетевого трафика.\n"
+            f"Сейчас подтверждено запусков: {count}. Не прошли проверку: {failed}.\n\n"
+            f"В этом чате новые подтверждённые запуски {status}. "
+            "Остальные запуски Bash обрабатываются отдельно. "
+            "Переключатель не перезапускает процессы.")
+    return text, {"inline_keyboard": [scenario_button(hidden),
+                    [{"text": "🏠 Главное меню", "callback_data": "menu_main"}]]}
+
 
 def fmt_process(info: Dict, count: int = 1) -> str:
     title = escape(info["name"])
@@ -668,7 +753,7 @@ def fmt_process(info: Dict, count: int = 1) -> str:
 def process_groups(procs: List[Dict]) -> list:
     groups = defaultdict(list)
     for proc in procs:
-        groups[proc["name"], proc["exe"], proc["username"], proc.get("verification")].append(proc)
+        groups[proc["name"], proc["exe"], proc["username"], proc.get("verification"), proc.get("scenario")].append(proc)
     return list(groups.values())
 
 def fmt_system_status() -> str:
@@ -752,9 +837,11 @@ def fmt_masks(mask_type: str) -> str:
 def get_proc_info(proc: psutil.Process) -> Optional[Dict]:
     try:
         with proc.oneshot():
+            name = proc.name()
             return {
+                "scenario": bash_scenario(proc) if name == "bash" else None,
                 "pid":        proc.pid,
-                "name":       proc.name(),
+                "name":       name,
                 "exe":        proc.exe() or "N/A",
                 "username":   proc.username(),
                 "create_time":datetime.fromtimestamp(proc.create_time()).strftime("%Y-%m-%d %H:%M:%S"),
@@ -769,6 +856,8 @@ def should_notify(info: Dict, cid: str) -> bool:
     s    = get_settings(cid)
     name = info["name"]
 
+    if name == "bash" and info.get("scenario") == "netdata_qos" and s.get("hide_netdata_qos", True):
+        return False
     if info["cpu"] < s["min_cpu_percent"]:
         return False
     if info["memory_mb"] < s["min_memory_mb"]:
@@ -943,6 +1032,12 @@ def handle_command(msg: dict) -> None:
         send_message(cid, about_text(), markup=kb_about())
     elif cmd == "/menu":
         send_message(cid, "🏠 <b>Главное меню</b>", markup=kb_main())
+    elif cmd == "/scenario":
+        if cid in active_users:
+            report, keyboard = scenario_report(cid)
+            send_message(cid, report, markup=keyboard)
+        else:
+            send_message(cid, "Сначала отправьте /start.")
     elif cmd == "/check":
         if cid in active_users:
             send_message(cid, check_login(), markup=kb_main())
@@ -981,7 +1076,7 @@ def handle_command(msg: dict) -> None:
     else:
         send_message(cid,
             "❓ Неизвестная команда.\n\nДоступные:\n"
-            "/start /stop /menu /about /status /check /help /settings\n"
+            "/start /stop /menu /about /scenario /status /check /help /settings\n"
             "/list /whitelist /imask /wmask\n"
             "/quiet /setcpu /setram /history",
             markup=kb_main())
@@ -1027,6 +1122,15 @@ def _dispatch_callback(cd: str, cid: str, mid: int) -> None:
     if cd == "menu_main":
         send_message(cid, "🏠 <b>Главное меню</b>", markup=kb_main(), edit_id=mid)
 
+    elif cd in ("scenario", "qos_hide", "qos_show"):
+        if cid not in active_users:
+            send_message(cid, "Сначала отправьте /start.")
+            return
+        if cd != "scenario":
+            get_settings(cid)["hide_netdata_qos"] = cd == "qos_hide"
+            _save(SETTINGS_FILE, user_settings)
+        report, keyboard = scenario_report(cid)
+        send_message(cid, report, markup=keyboard)
     elif cd == "noise":
         send_message(cid, remove_noise())
     elif cd == "menu_about":
@@ -1303,6 +1407,7 @@ def _dispatch_callback(cd: str, cid: str, mid: int) -> None:
             "/start — активировать бот\n"
             "/stop — отключить уведомления\n"
             "/menu — главное меню\n/about — версия и ссылки на GitHub\n"
+            "/scenario — фильтр Netdata\n"
             "/check — проверить файлы служб экрана входа\n"
             "/status — RAM, CPU, диск, порты\n"
             "/settings — настройки фильтров\n"
@@ -1397,12 +1502,12 @@ def notification_flusher() -> None:
                             pass
                     if len(procs) == 1:
                         send_message(cid, fmt_process(procs[0]),
-                                     markup=kb_process(procs[0]["name"]))
+                                     markup=kb_process(procs[0]["name"], scenario=procs[0].get("scenario")))
                     else:
                         for group in process_groups(procs):
                             proc = group[0]
                             send_message(cid, fmt_process(proc, len(group)),
-                                         markup=kb_process_compact(proc["name"]))
+                                         markup=kb_process_compact(proc["name"], proc.get("scenario")))
                     pending[cid].clear()
         except Exception as e:
             log.error("Flusher error: %s", e)
@@ -1439,7 +1544,7 @@ def process_monitor() -> None:
                     else:
                         if not is_quiet(cid):
                             send_message(cid, fmt_process(info),
-                                         markup=kb_process(info["name"]))
+                                         markup=kb_process(info["name"], scenario=info.get("scenario")))
 
             save_counter += 1
             if save_counter >= 60:
