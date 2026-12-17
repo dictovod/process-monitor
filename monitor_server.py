@@ -38,7 +38,7 @@ from collections import defaultdict
 # ─────────────────────────────────────────────
 #  КОНФИГУРАЦИЯ — измени токен здесь
 # ─────────────────────────────────────────────
-TELEGRAM_TOKEN = "5214842839:AAGLsMzJh_T0g5iih3Q7tSXbBbX_AP4bwF8"
+TELEGRAM_TOKEN = "YOUR_BOT_TOKEN"
 CHECK_INTERVAL  = 5          # секунд между проверками процессов
 BASE_DIR        = os.environ.get("MONITOR_DATA_DIR", "/root/Desktop/process-monitor")
 LOG_FILE        = f"{BASE_DIR}/monitor.log"
@@ -247,7 +247,7 @@ def get_updates(offset: int, timeout: int = 30) -> List[Dict]:
 # ─────────────────────────────────────────────
 #  МЕНЮ / КЛАВИАТУРЫ
 # ─────────────────────────────────────────────
-VERSION = "2.7.0"
+VERSION = "2.7.1"
 REPO = "https://github.com/dictovod/process-monitor"
 VERSION_URL = "https://raw.githubusercontent.com/dictovod/process-monitor/main/VERSION"
 UPDATE_STATE = os.path.join(BASE_DIR, "update_notice.json")
@@ -466,11 +466,11 @@ def remove_noise():
     enabled = _load(ssh_noise_file(), False) is True
     if not enabled:
         _save(ssh_noise_file(), True)
-    (existing if enabled else added).append("• SSH: скрывать разрывы до входа")
+    (existing if enabled else added).append("• SSH: только подтверждённые входы")
     return "\n".join([
         "Убрал шум.", "Добавлено:", *(added or ["—"]),
         "Уже было:", *(existing or ["—"]),
-        "Оставляю успешные и неясные подключения SSH. Не добавляю в игнор: sftp-server, bash, sh, python3, acme.sh, systemd-timedated.",
+        "Показываю только подтверждённые входы SSH. Не добавляю в игнор: sftp-server, bash, sh, python3, acme.sh, systemd-timedated.",
         "Список общий для всех, кто получает уведомления этого бота.",
     ])
 
@@ -1577,10 +1577,9 @@ def resolve_ssh(waiting, now):
     ready, keep = [], []
     for info in waiting:
         result = ssh_outcome(info, events or {})
-        if result == "preauth":
-            continue
-        if result == "unknown" and events is not None and now - info["ssh_seen"] < 45:
-            keep.append(info)
+        if result != "accepted":
+            if result == "unknown" and now - info["ssh_seen"] < 45:
+                keep.append(info)
             continue
         info["ssh_result"] = result
         ready.append(info)

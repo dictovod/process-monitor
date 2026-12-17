@@ -187,7 +187,15 @@ class SSHNoiseTests(unittest.TestCase):
             ready = bot.resolve_ssh(waiting, 105)
             self.assertEqual([p["ssh_result"] for p in ready], ["accepted"])
             self.assertEqual(len(waiting), 1)
-            self.assertEqual(bot.resolve_ssh(waiting, 146)[0]["ssh_result"], "unknown")
+            self.assertEqual(bot.resolve_ssh(waiting, 146), [])
+            self.assertFalse(waiting)
+
+    def test_ssh_journal_recovery(self):
+        waiting = [dict(pid=1, username="root", ssh_start=100, ssh_seen=101)]
+        with patch.object(bot, "ssh_journal", side_effect=[
+                OSError(), {1: [(108, "Accepted publickey for user")]}]):
+            self.assertEqual(bot.resolve_ssh(waiting, 105), [])
+            self.assertEqual(bot.resolve_ssh(waiting, 110)[0]["ssh_result"], "accepted")
             self.assertFalse(waiting)
 
     def test_auto_install(self):
