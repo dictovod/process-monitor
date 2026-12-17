@@ -57,7 +57,7 @@ DEFAULT_SYSTEM = {
     "systemd","kthreadd","rcu_gp","rcu_par_gp","kworker","kcompactd",
     "ksoftirqd","migration","watchdog","cpuhp","kdevtmpfs","netns",
     "khungtaskd","oom_reaper","writeback","kblockd","kintegrityd",
-    "devfreq_wq","watchdogd","kswapd","sshd","bash","sh","python3",
+    "devfreq_wq","watchdogd","kswapd",
     "python","grep","cat","ls","ps","top","htop","systemd-journald",
     "systemd-udevd","systemd-logind","dbus-daemon","NetworkManager",
     "rsyslogd","cron","agetty","login",
@@ -160,7 +160,7 @@ def _mask_match(name: str, masks) -> bool:
     Поддерживает regex (re.search) с fallback на простое вхождение подстроки.
     Благодаря этому работает с именами вроде runc:[2:INIT], containerd-shim и т.п.
     """
-    for mask in masks:
+    for mask in tuple(masks):
         try:
             if re.search(mask, name):
                 return True
@@ -247,7 +247,7 @@ def get_updates(offset: int, timeout: int = 30) -> List[Dict]:
 # ─────────────────────────────────────────────
 #  МЕНЮ / КЛАВИАТУРЫ
 # ─────────────────────────────────────────────
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 REPO = "https://github.com/dictovod/process-monitor"
 VERSION_URL = "https://raw.githubusercontent.com/dictovod/process-monitor/main/VERSION"
 UPDATE_STATE = os.path.join(BASE_DIR, "update_notice.json")
@@ -320,6 +320,7 @@ def update_checker():
 
 def kb_main() -> dict:
     return {"inline_keyboard": [
+        noise_row(),
         [{"text": "🔎 Проверить службы входа", "callback_data": "check_login"}],
         [{"text": "📊 Статус системы",       "callback_data": "sys_status"}],
         [{"text": "⚙️ Настройки",            "callback_data": "menu_settings"}],
@@ -386,8 +387,8 @@ def kb_list_page(list_type: str, page: int, total_pages: int,
     start = page * PER
     rows  = []
     for item in items[start:start + PER]:
-        cb = f"rm_{list_type}_{item}"
-        rows.append([{"text": f"🗑 {item}", "callback_data": cb[:64]}])
+        cb = f"del:{list_type}:{name_id(item)}"
+        rows.append([{"text": button_text(f"🗑 {item}"), "callback_data": cb}])
     nav = []
     if page > 0:
         nav.append({"text": "◀️ Назад",   "callback_data": f"list_{list_type}_{page-1}"})
@@ -405,8 +406,8 @@ def kb_masks_page(mask_type: str, page: int, total_pages: int,
     start = page * PER
     rows  = []
     for item in items[start:start + PER]:
-        cb = f"rmmask_{mask_type}_{item}"
-        rows.append([{"text": f"🗑 {item}", "callback_data": cb[:64]}])
+        cb = f"maskdel:{mask_type}:{name_id(item)}"
+        rows.append([{"text": button_text(f"🗑 {item}"), "callback_data": cb}])
     nav = []
     if page > 0:
         nav.append({"text": "◀️ Назад",   "callback_data": f"masks_{mask_type}_{page-1}"})
@@ -420,7 +421,7 @@ def kb_masks_page(mask_type: str, page: int, total_pages: int,
 
 def kb_stats_menu() -> dict:
     top = sorted(process_stats.items(), key=lambda x: len(x[1]), reverse=True)[:5]
-    rows = [[{"text": f"📊 {n} ({len(v)} событий)", "callback_data": f"pstat_{n[:40]}"}]
+    rows = [[{"text": button_text(f"📊 {n} ({len(v)} событий)"), "callback_data": f"top:stats:{name_id(n)}"}]
             for n, v in top]
     rows += [
         [{"text": "📈 Общая сводка",      "callback_data": "stats_total"}],
@@ -438,44 +439,81 @@ def kb_help() -> dict:
         [{"text": "🔙 Главное меню",      "callback_data": "menu_main"}],
     ]}
 
-def kb_process(name: str) -> dict:
-    if len(name.encode("utf-8")) > 50:
-        return {"inline_keyboard": [[{"text": "🏠 Главное меню", "callback_data": "menu_main"}]]}
-    safe = name
+NOISE_MASKS = ("kworker", "^netdata$", r"\.plugin$")
+
+
+def noise_row():
+    return [{"text": "Убрать шум", "callback_data": "noise"}]
+
+
+def remove_noise():
+    added, existing = [], []
+    for kind, rules, target, path in (
+        ("маска", NOISE_MASKS, ignored_masks, IGNORED_MASKS_FILE),
+        ("имя", ("sessionclean",), ignored_procs, IGNORED_FILE),
+    ):
+        for value in rules:
+            bucket = existing if value in target else added
+            bucket.append(f"• {kind} <code>{value}</code>")
+        if not target.issuperset(rules):
+            _save(path, sorted(target.union(rules)))
+            target.update(rules)
+    return "\n".join([
+        "Убрал шум.", "Добавлено:", *(added or ["—"]),
+        "Уже было:", *(existing or ["—"]),
+        "Не скрываю: sshd, sftp-server, bash, sh, python3, acme.sh, systemd-timedated.",
+        "Список общий для всех, кто получает уведомления этого бота.",
+    ])
+
+
+def button_text(label):
+    return " ".join(label.splitlines())[:64]
+
+
+def name_id(name):
+    return hashlib.sha256(name.encode()).hexdigest()[:20]
+
+
+def kb_process(name: str, compact=False) -> dict:
+    key = name_id(name)
     prefix = _make_prefix(name)
-    rows = [
-        [
-            {"text": "🔕 Скрыть имя", "callback_data": f"add_ignored_{safe}"},
-            {"text": "⭐ В белый список", "callback_data": f"add_whitelist_{safe}"}
-        ]
-    ]
+    actions = [("hide", f"Скрыть имя: {name}"),
+               ("show", f"В белый список: {name}")]
     if prefix != name and re.fullmatch(r"[A-Za-z0-9_]{4,35}", prefix):
-        rows.append([
-            {"text": f"🔇 Скрыть: …{prefix}…", "callback_data": f"add_imask_{prefix}"},
-            {"text": f"⭐ В список: …{prefix}…", "callback_data": f"add_wmask_{prefix}"}
-        ])
-    rows.append([{"text": "📊 Статистика", "callback_data": f"pstat_{safe}"}])
-    rows.append([{"text": "🏠 Главное меню", "callback_data": "menu_main"}])
+        actions.extend([("hide_mask", f"Скрыть всё, где есть: {prefix}"),
+                        ("show_mask", f"В белый список всё, где есть: {prefix}")])
+    actions.append(("stats", f"Статистика: {name}"))
+    rows = [[{"text": button_text(label), "callback_data": f"card:{action}:{key}"}]
+            for action, label in actions]
+    rows.append(noise_row())
+    if not compact:
+        rows.append([{"text": "🏠 Главное меню", "callback_data": "menu_main"}])
     return {"inline_keyboard": rows}
 
+
 def kb_process_compact(name: str) -> dict:
-    if len(name.encode("utf-8")) > 50:
-        return {"inline_keyboard": [[{"text": "🏠 Главное меню", "callback_data": "menu_main"}]]}
-    safe = name
-    prefix = _make_prefix(name)
-    rows = [
-        [
-            {"text": "🔕 Скрыть имя", "callback_data": f"add_ignored_{safe}"},
-            {"text": "⭐ В белый список", "callback_data": f"add_whitelist_{safe}"}
-        ]
-    ]
-    if prefix != name and re.fullmatch(r"[A-Za-z0-9_]{4,35}", prefix):
-        rows.append([
-            {"text": f"🔇 Скрыть: …{prefix}…", "callback_data": f"add_imask_{prefix}"},
-            {"text": f"⭐ В список: …{prefix}…", "callback_data": f"add_wmask_{prefix}"}
-        ])
-    rows.append([{"text": "📊 Статистика процесса", "callback_data": f"pstat_{safe}"}])
-    return {"inline_keyboard": rows}
+    return kb_process(name, compact=True)
+
+
+def card_action(data, message):
+    # Telegram передаёт смещения форматирования в кодовых единицах UTF-16.
+    _, action, key = data.split(":", 2)
+    raw = message.get("text", "").encode("utf-16-le")
+    for entity in message.get("entities", []):
+        if entity["type"] != "bold":
+            continue
+        start = 2 * entity["offset"]
+        name = raw[start:start + 2 * entity["length"]].decode("utf-16-le")
+        if name_id(name) != key:
+            continue
+        prefix = _make_prefix(name)
+        actions = {"hide": "add_ignored_" + name, "show": "add_whitelist_" + name,
+                   "stats": "pstat_" + name}
+        if prefix != name and re.fullmatch(r"[A-Za-z0-9_]{4,35}", prefix):
+            actions.update(hide_mask="add_imask_" + prefix, show_mask="add_wmask_" + prefix)
+        return actions.get(action)
+    return None
+
 
 def kb_status() -> dict:
     return {"inline_keyboard": [[
@@ -614,7 +652,7 @@ def process_hint(info: Dict) -> str:
     return f"{description}\n<i>{label}</i>"
 
 def fmt_process(info: Dict, count: int = 1) -> str:
-    title = escape(info["name"][:120])
+    title = escape(info["name"])
     repeat = f" × {count} (показан один)" if count > 1 else ""
     path = escape((info["exe"] or "N/A")[:240])
     return (
@@ -676,16 +714,16 @@ def fmt_stats_total() -> str:
               f"Уникальных процессов: <b>{unique}</b>\n",
               "<b>Топ-10:</b>"]
     for i, (name, stats) in enumerate(top, 1):
-        lines.append(f"{i}. <code>{name}</code> — {len(stats)}")
+        lines.append(f"{i}. <code>{escape(name)}</code> — {len(stats)}")
     return "\n".join(lines)
 
 def fmt_proc_stats(name: str) -> str:
     stats = process_stats.get(name, [])
     if not stats:
-        return f"📊 Нет статистики для <code>{name}</code>"
+        return f"📊 Нет статистики для <code>{escape(name)}</code>"
     last  = stats[-1]
     lines = [
-        f"📊 <b>Статистика: {name}</b>\n",
+        f"📊 <b>Статистика: {escape(name)}</b>\n",
         f"Всего событий: <b>{len(stats)}</b>",
         f"Первый раз: {stats[0]['ts'][:16]}",
         f"Последний раз: {last['ts'][:16]}\n",
@@ -704,7 +742,7 @@ def fmt_masks(mask_type: str) -> str:
         return f"<b>{label}</b>\n\nСписок пуст.\nДобавить: <code>{cmd} runc</code>"
     lines = [f"<b>{label}</b>  ({len(masks)} шт.)\n"]
     for m in masks:
-        lines.append(f"• <code>{m}</code>")
+        lines.append(f"• <code>{escape(m)}</code>")
     lines.append(f"\nДобавить: <code>{cmd} имя_или_regex</code>")
     return "\n".join(lines)
 
@@ -958,6 +996,11 @@ def handle_callback(cq: dict) -> None:
     cb_id   = cq["id"]
     answer_text = ""
     try:
+        if cd.startswith("card:"):
+            cd = card_action(cd, cq["message"])
+            if not cd:
+                answer_text = "Карточка недоступна. Откройте новое уведомление."
+                return
         _dispatch_callback(cd, chat_id, mid)
     except Exception as e:
         log.error("Callback dispatch error: %s", e)
@@ -968,9 +1011,24 @@ def handle_callback(cq: dict) -> None:
 def _dispatch_callback(cd: str, cid: str, mid: int) -> None:
 
     # ─── навигация по меню ───
+    if cd.startswith(("del:", "top:", "maskdel:")):
+        action, kind, key = cd.split(":", 2)
+        if action == "top":
+            source = process_stats
+        elif action == "maskdel":
+            source = ignored_masks if kind == "ignored" else whitelist_masks
+        else:
+            source = ignored_procs if kind == "ignored" else whitelist_procs
+        item = next((n for n in list(source) if name_id(n) == key), None)
+        if item is None:
+            return
+        prefix = {"top": "pstat_", "del": f"rm_{kind}_", "maskdel": f"rmmask_{kind}_"}
+        cd = prefix[action] + item
     if cd == "menu_main":
         send_message(cid, "🏠 <b>Главное меню</b>", markup=kb_main(), edit_id=mid)
 
+    elif cd == "noise":
+        send_message(cid, remove_noise())
     elif cd == "menu_about":
         send_message(cid, about_text(), markup=kb_about(), edit_id=mid)
     elif cd == "check_login" and cid in active_users:
@@ -1141,12 +1199,12 @@ def _dispatch_callback(cd: str, cid: str, mid: int) -> None:
             if ltype == "ignored":
                 ignored_procs.discard(name)
                 _save(IGNORED_FILE, list(ignored_procs))
-                send_message(cid, f"🔔 <code>{name}</code> удалён из игнорируемых",
+                send_message(cid, f"🔔 <code>{escape(name)}</code> удалён из игнорируемых",
                              markup=kb_lists(), edit_id=mid)
             else:
                 whitelist_procs.discard(name)
                 _save(WHITELIST_FILE, list(whitelist_procs))
-                send_message(cid, f"❌ <code>{name}</code> удалён из белого списка",
+                send_message(cid, f"❌ <code>{escape(name)}</code> удалён из белого списка",
                              markup=kb_lists(), edit_id=mid)
 
     # ─── удаление маски ───
@@ -1157,12 +1215,12 @@ def _dispatch_callback(cd: str, cid: str, mid: int) -> None:
             if mtype == "ignored":
                 ignored_masks.discard(mask)
                 _save(IGNORED_MASKS_FILE, list(ignored_masks))
-                send_message(cid, f"🔔 Маска <code>{mask}</code> удалена из игнорируемых",
+                send_message(cid, f"🔔 Маска <code>{escape(mask)}</code> удалена из игнорируемых",
                              markup=kb_masks(), edit_id=mid)
             else:
                 whitelist_masks.discard(mask)
                 _save(WHITELIST_MASKS_FILE, list(whitelist_masks))
-                send_message(cid, f"❌ Маска <code>{mask}</code> удалена из белого списка",
+                send_message(cid, f"❌ Маска <code>{escape(mask)}</code> удалена из белого списка",
                              markup=kb_masks(), edit_id=mid)
 
     # ─── очистка списка ───
@@ -1196,14 +1254,14 @@ def _dispatch_callback(cd: str, cid: str, mid: int) -> None:
         name = cd[len("add_ignored_"):]
         ignored_procs.add(name)
         _save(IGNORED_FILE, list(ignored_procs))
-        send_message(cid, f"🚫 <code>{name}</code> добавлен в игнорируемые", edit_id=mid)
+        send_message(cid, f"🚫 <code>{escape(name)}</code> добавлен в игнорируемые", edit_id=mid)
 
     # ─── добавить в белый список ───
     elif cd.startswith("add_whitelist_"):
         name = cd[len("add_whitelist_"):]
         whitelist_procs.add(name)
         _save(WHITELIST_FILE, list(whitelist_procs))
-        send_message(cid, f"⭐ <code>{name}</code> добавлен в белый список", edit_id=mid)
+        send_message(cid, f"⭐ <code>{escape(name)}</code> добавлен в белый список", edit_id=mid)
 
     # ─── маска игнора ───
     elif cd.startswith("add_imask_"):
@@ -1211,7 +1269,7 @@ def _dispatch_callback(cd: str, cid: str, mid: int) -> None:
         ignored_masks.add(mask)
         _save(IGNORED_MASKS_FILE, list(ignored_masks))
         send_message(cid,
-            f"🔇 Маска <code>{mask}</code> добавлена в игнорируемые\n"
+            f"🔇 Маска <code>{escape(mask)}</code> добавлена в игнорируемые\n"
             f"💡 Поймает все процессы, содержащие «{mask}» в имени",
             edit_id=mid)
 
@@ -1221,7 +1279,7 @@ def _dispatch_callback(cd: str, cid: str, mid: int) -> None:
         whitelist_masks.add(mask)
         _save(WHITELIST_MASKS_FILE, list(whitelist_masks))
         send_message(cid,
-            f"✅ Маска <code>{mask}</code> добавлена в белый список\n"
+            f"✅ Маска <code>{escape(mask)}</code> добавлена в белый список\n"
             f"💡 Поймает все процессы, содержащие «{mask}» в имени",
             edit_id=mid)
 
@@ -1323,8 +1381,9 @@ def notification_flusher() -> None:
         try:
             with _lock:
                 for cid in list(pending.keys()):
-                    procs = pending[cid]
+                    procs = [p for p in pending[cid] if should_notify(p, cid)]
                     if not procs:
+                        pending[cid].clear()
                         continue
                     if is_quiet(cid):
                         continue

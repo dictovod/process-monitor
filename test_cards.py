@@ -83,3 +83,45 @@ class Updates(unittest.TestCase):
             bot.check_version()
             self.assertEqual(send.call_count, 2)
             self.assertEqual(send.call_args.args[0], "1")
+
+class NoiseControls(unittest.TestCase):
+    def test_preset(self):
+        with tempfile.TemporaryDirectory() as folder,                 patch.object(bot, "IGNORED_FILE", os.path.join(folder, "names.json")),                 patch.object(bot, "IGNORED_MASKS_FILE", os.path.join(folder, "masks.json")),                 patch.object(bot, "ignored_procs", {"custom"}),                 patch.object(bot, "ignored_masks", {"kworker"}),                 patch.object(bot, "user_settings", {"2": bot.DEFAULT_SETTINGS.copy()}), patch.object(bot, "send_message") as send:
+            bot._dispatch_callback("noise", "1", 1)
+            report = send.call_args.args[1]
+            self.assertIn("kworker", report.split("Уже было:")[1])
+            self.assertIn("Список общий для всех", report)
+            with patch.object(bot, "_save") as save:
+                second = bot.remove_noise()
+                save.assert_not_called()
+            self.assertIn("Добавлено:\n—", second)
+            self.assertEqual(bot._load(bot.IGNORED_FILE, []), ["custom", "sessionclean"])
+            self.assertEqual(bot._load(bot.IGNORED_MASKS_FILE, []),
+                             sorted(["kworker", "^netdata$", r"\.plugin$"]))
+            for name in ("kworker/0:1", "nfacct.plugin", "apps.plugin", "netdata", "sessionclean"):
+                self.assertFalse(bot.should_notify(dict(name=name, cpu=0, memory_mb=0), "2"), name)
+            for name in ("sshd", "bash", "sh", "sftp-server", "python3", "acme.sh",
+                         "systemd-timedated", "netdata-helper", "testXplugin"):
+                self.assertTrue(bot.should_notify(dict(name=name, cpu=0, memory_mb=0), "2"), name)
+
+    def test_buttons(self):
+        self.assertIn(bot.noise_row(), bot.kb_main()["inline_keyboard"])
+        for name in ("kworker/u2:0-events_unbound", "nfacct.plugin", "🧪" + "я"*140):
+            msg = {"text": "🔔 " + name + " × 2", "entities": [
+                {"type": "bold", "offset": 3, "length": len(name.encode("utf-16-le"))//2}]}
+            card = bot.fmt_process(dict(name=name, exe="N/A", username="root", pid=42,
+                                         create_time="12:00", cpu=0, memory_mb=0))
+            self.assertIn(name, card)
+            for keyboard in (bot.kb_process, bot.kb_process_compact):
+                rows = keyboard(name)["inline_keyboard"]
+                self.assertIn(bot.noise_row(), rows)
+                self.assertEqual(rows[0][0]["text"], ("Скрыть имя: "+name)[:64])
+                self.assertEqual(bot.card_action(rows[0][0]["callback_data"], msg), "add_ignored_"+name)
+                if name.startswith("kworker"):
+                    self.assertEqual(rows[2][0]["text"], "Скрыть всё, где есть: kworker")
+                    self.assertEqual(bot.card_action(rows[2][0]["callback_data"], msg), "add_imask_kworker")
+                for button, in rows:
+                    self.assertLessEqual(len(button["text"]), 64)
+                    self.assertNotIn("\n", button["text"])
+                    self.assertLessEqual(len(button["callback_data"].encode()), 64)
+                    self.assertNotIn(name, button["callback_data"])
