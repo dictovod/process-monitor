@@ -264,3 +264,22 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(bot.resolve_ssh([child], 110, seen), [])
             events[19].append((112, "Accepted password for user"))
             self.assertEqual(len(bot.resolve_ssh([dict(parent, ssh_start=111)], 115, seen)), 1)
+
+    def test_public_addresses(self):
+        from types import SimpleNamespace
+        entries = [SimpleNamespace(family=bot.socket.AF_INET, address=a)
+                   for a in ("127.0.0.1", "10.1.1.1", "8.8.8.8", "8.8.8.8", "224.0.0.1")]
+        with patch.object(bot.psutil, "net_if_addrs", return_value={"eth0": entries}):
+            self.assertEqual(bot.public_addresses(), "<code>8.8.8.8</code>")
+            entries.clear()
+            self.assertIn("не найден", bot.public_addresses())
+
+    def test_blocked_chat(self):
+        with patch.object(bot, "blocked_chats", set()), patch.object(bot, "active_users", {"1"}), patch.object(bot.SESSION, "post") as post:
+            post.return_value.json.return_value = dict(error_code=403, description="Forbidden: bot was blocked by the user")
+            bot.send_message("1", "a")
+            bot.send_message("1", "b")
+            self.assertEqual(post.call_count, 1)
+            post.return_value.json.return_value = dict(ok=True, result={"message_id": 1})
+            bot.cmd_start("1", "test")
+            self.assertEqual(post.call_count, 2)

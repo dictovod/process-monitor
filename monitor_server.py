@@ -6,6 +6,8 @@ Process Monitor Pro — профессиональный Telegram-бот мон�
 
 from html import escape
 import hashlib
+import socket
+import ipaddress
 import stat
 from pathlib import Path
 from functools import lru_cache
@@ -186,11 +188,17 @@ BASE_URL = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 SESSION  = requests.Session()
 SESSION.headers.update({"Content-Type": "application/json"})
 
+blocked_chats = set()
+
+
 def _tg(method: str, **kwargs) -> Optional[Dict]:
     try:
         r = SESSION.post(f"{BASE_URL}/{method}", json=kwargs, timeout=35)
         data = r.json()
         if not data.get("ok"):
+            if (method == "sendMessage" and data.get("error_code") == 403
+                    and "bot was blocked by the user" in data.get("description", "")):
+                blocked_chats.add(str(kwargs["chat_id"]))
             log.warning("TG %s error: %s", method, data.get("description", "?"))
             return None
         return data.get("result")
@@ -202,6 +210,8 @@ def send_message(chat_id: str, text: str,
                  markup: dict = None,
                  edit_id: int = None,
                  parse_mode: str = "HTML") -> Optional[int]:
+    if str(chat_id) in blocked_chats:
+        return None
     params = dict(chat_id=chat_id, text=text, parse_mode=parse_mode)
     if markup:
         params["reply_markup"] = markup
@@ -247,7 +257,7 @@ def get_updates(offset: int, timeout: int = 30) -> List[Dict]:
 # ─────────────────────────────────────────────
 #  МЕНЮ / КЛАВИАТУРЫ
 # ─────────────────────────────────────────────
-VERSION = "2.8.0"
+VERSION = "2.8.1"
 REPO = "https://github.com/dictovod/process-monitor"
 VERSION_URL = "https://raw.githubusercontent.com/dictovod/process-monitor/main/VERSION"
 UPDATE_STATE = os.path.join(BASE_DIR, "update_notice.json")
@@ -834,6 +844,25 @@ def process_groups(procs: List[Dict]) -> list:
         groups[proc["name"], proc["exe"], proc["username"], proc.get("verification"), proc.get("scenario"), proc.get("ssh_result")].append(proc)
     return list(groups.values())
 
+def public_addresses():
+    addresses = set()
+    try:
+        for entries in psutil.net_if_addrs().values():
+            for entry in entries:
+                if entry.family not in (socket.AF_INET, socket.AF_INET6):
+                    continue
+                try:
+                    addr = ipaddress.ip_address(entry.address.split("%")[0])
+                except ValueError:
+                    continue
+                if addr.is_global and not addr.is_multicast:
+                    addresses.add(addr)
+    except OSError:
+        return "недоступен"
+    ordered = sorted(addresses, key=lambda a: (a.version, int(a)))
+    return ", ".join(f"<code>{a}</code>" for a in ordered[:8]) or "не найден на интерфейсах"
+
+
 def fmt_system_status() -> str:
     mem  = psutil.virtual_memory()
     swap = psutil.swap_memory()
@@ -854,13 +883,15 @@ def fmt_system_status() -> str:
                             pname = psutil.Process(conn.pid).name()
                     except Exception:
                         pass
-                    ports.append(f"  TCP:{conn.laddr.port} → {pname}")
+                    ports.append(f"  TCP:{conn.laddr.port} → {escape(pname)}")
     except Exception:
         pass
     ports_str = "\n".join(sorted(ports[:25])) or "  нет"
 
     return (
         f"📊 <b>Статус системы</b>  <i>{datetime.now().strftime('%H:%M:%S')}</i>\n\n"
+        f"Сервер · <code>{escape(socket.gethostname())}</code>\n"
+        f"Внешний IP · {public_addresses()}\n\n"
         f"🖥 <b>CPU:</b> {cpu:.1f}%\n\n"
         f"💾 <b>RAM:</b> {mem.used/1024**3:.1f} / {mem.total/1024**3:.1f} GB ({mem.percent}%)\n"
         f"🔄 <b>Swap:</b> {swap.used/1024**3:.1f} / {swap.total/1024**3:.1f} GB ({swap.percent}%)\n\n"
@@ -987,6 +1018,7 @@ def record_stat(info: Dict) -> None:
 #  ОБРАБОТЧИКИ КОМАНД
 # ─────────────────────────────────────────────
 def cmd_start(cid: str, username: str) -> None:
+    blocked_chats.discard(cid)
     if cid not in active_users:
         active_users.add(cid)
         user_settings[cid] = DEFAULT_SETTINGS.copy()
