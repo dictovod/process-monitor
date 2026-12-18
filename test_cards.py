@@ -209,3 +209,58 @@ class SSHNoiseTests(unittest.TestCase):
                 bot.setup_fail2ban()
                 self.assertIn("port = 2222", bot.F2B_FILE.read_text())
                 self.assertEqual(run.call_args.args[0][-2:], ("status","sshd"))
+
+class ReleaseTests(unittest.TestCase):
+    def test_update_permissions(self):
+        cq = {"id": "q", "data": "update:check", "from": {"id": 7},
+              "message": {"chat": {"type": "private", "id": 7}, "message_id": 1}}
+        with patch.object(bot, "_load", return_value=7), patch.object(bot, "answer_callback"), patch.object(bot, "update_action") as action:
+            bot.handle_callback(cq)
+            action.assert_called_once_with("7", 1, "update:check")
+            cq["from"]["id"] = 8
+            bot.handle_callback(cq)
+            cq["from"]["id"] = 7
+            cq["message"]["chat"]["type"] = "group"
+            bot.handle_callback(cq)
+            self.assertEqual(action.call_count, 1)
+
+    def test_update_confirmation(self):
+        with patch.object(bot.requests, "get") as get, patch.object(bot, "install_version") as install, patch.object(bot, "send_message"):
+            get.return_value.text = "3.0.0"
+            bot.update_action("7", 1, "update:check")
+            bot.update_action("7", 1, "update:2.9.0")
+            install.assert_not_called()
+            bot.update_action("7", 1, "update:3.0.0")
+            install.assert_called_once_with("3.0.0")
+
+    def test_install_and_recovery(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder, patch.object(bot, "save_all"), patch.object(bot.requests, "get") as get, patch.object(bot.os, "execv") as restart, patch.object(bot, "TELEGRAM_TOKEN", "test-token"):
+            path = Path(folder) / "monitor.py"
+            path.write_bytes(b"old")
+            with patch.object(bot, "__file__", str(path)):
+                src = b'VERSION = "3.0.0"\nTELEGRAM_TOKEN = "placeholder"\n'
+                get.return_value.content = src + b"def"
+                with self.assertRaises(SyntaxError):
+                    bot.install_version("3.0.0")
+                self.assertEqual(path.read_bytes(), b"old")
+                get.return_value.content = src
+                restart.side_effect = OSError()
+                with self.assertRaises(OSError):
+                    bot.install_version("3.0.0")
+                self.assertEqual(path.read_bytes(), b"old")
+                restart.side_effect = None
+                bot.install_version("3.0.0")
+                self.assertIn(b'"test-token"', path.read_bytes())
+                self.assertEqual(path.with_suffix(".py.bak").read_bytes(), b"old")
+
+    def test_one_notification_per_login(self):
+        parent = dict(pid=19, username="root", ssh_start=100, ssh_seen=101)
+        child = dict(parent, pid=20, username="sshd", ssh_parent=19)
+        events = {19: [(102, "Accepted publickey for root")]}
+        seen = {}
+        with patch.object(bot, "ssh_journal", return_value=events):
+            self.assertEqual(bot.resolve_ssh([parent], 105, seen), [parent])
+            self.assertEqual(bot.resolve_ssh([child], 110, seen), [])
+            events[19].append((112, "Accepted password for user"))
+            self.assertEqual(len(bot.resolve_ssh([dict(parent, ssh_start=111)], 115, seen)), 1)

@@ -247,7 +247,7 @@ def get_updates(offset: int, timeout: int = 30) -> List[Dict]:
 # ─────────────────────────────────────────────
 #  МЕНЮ / КЛАВИАТУРЫ
 # ─────────────────────────────────────────────
-VERSION = "2.7.1"
+VERSION = "2.8.0"
 REPO = "https://github.com/dictovod/process-monitor"
 VERSION_URL = "https://raw.githubusercontent.com/dictovod/process-monitor/main/VERSION"
 UPDATE_STATE = os.path.join(BASE_DIR, "update_notice.json")
@@ -261,8 +261,71 @@ def version_number(value):
     return tuple(map(int, value.split(".")))
 
 
+def atomic_script(path, content):
+    import tempfile
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        except Exception:
+            f.close()
+            tmp.unlink()
+            raise
+    try:
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def install_version(version):
+    if version_number(version) <= version_number(VERSION):
+        raise ValueError("Версия устарела")
+    url = f"https://raw.githubusercontent.com/dictovod/process-monitor/refs/tags/v{version}/monitor_server.py"
+    response = requests.get(url, timeout=15)
+    response.raise_for_status()
+    source = response.content.decode("utf-8")
+    if re.findall(r'^VERSION = "([^"]+)"$', source, re.M) != [version]:
+        raise ValueError("Версия файла не совпадает")
+    source, count = re.subn(r'^TELEGRAM_TOKEN = "[^"]*"$',
+                            lambda _: "TELEGRAM_TOKEN = " + json.dumps(TELEGRAM_TOKEN),
+                            source, flags=re.M)
+    if count != 1:
+        raise ValueError("Нет единственной строки токена")
+    path = Path(__file__).resolve()
+    compile(source, str(path), "exec")
+    save_all()
+    original = path.read_bytes()
+    atomic_script(path.with_suffix(".py.bak"), original)
+    atomic_script(path, source.encode("utf-8"))
+    try:
+        os.execv(sys.executable, [sys.executable, str(path), *sys.argv[1:]])
+    except OSError:
+        atomic_script(path, original)
+        raise
+
+
+def update_action(cid, mid, action):
+    response = requests.get(VERSION_URL, timeout=10)
+    response.raise_for_status()
+    version = response.text.strip()
+    if version_number(version) <= version_number(VERSION):
+        send_message(cid, f"Установлена версия {VERSION}. Новых версий нет.",
+                     markup=kb_about(), edit_id=mid)
+    elif action == "update:" + version:
+        send_message(cid, f"Устанавливаю {version}. После перезапуска проверьте /about.", edit_id=mid)
+        install_version(version)
+    else:
+        send_message(cid, f"Обновить {VERSION} до {version} с GitHub и перезапустить бота?",
+                     markup={"inline_keyboard": [[
+                         {"text": "Установить " + version, "callback_data": "update:" + version},
+                         {"text": "Отмена", "callback_data": "menu_about"}]]}, edit_id=mid)
+
+
 def kb_about():
     return {"inline_keyboard": [
+        [{"text": "🔄 Обновить бота", "callback_data": "update:check"}],
         [{"text": "📦 Исходный код", "url": REPO + "/tree/main"},
          {"text": "📝 История изменений", "url": REPO + "/blob/main/CHANGELOG.md"}],
         [{"text": "🐞 Сообщить об ошибке", "url": REPO + "/issues/new"}],
@@ -276,7 +339,7 @@ def about_text():
     if not latest:
         status = "Нет свежих данных с GitHub."
     elif version_number(latest) > version_number(VERSION):
-        status = f"Доступна версия {latest}. Установка вручную."
+        status = f"Доступна версия {latest}. Обновление доступно администратору."
     else:
         status = "На GitHub нет более новой версии."
     return (
@@ -302,7 +365,7 @@ def check_version():
     if _load(UPDATE_STATE, {}) == notice:
         return
     if send_message(admin, f"📦 Доступен Process Monitor {value}. Установлена версия {VERSION}. "
-                    "Обновление устанавливается вручную.", markup=kb_about()):
+                    "Нажмите «Обновить бота».", markup=kb_about()):
         _save(UPDATE_STATE, notice)
 
 
@@ -1106,6 +1169,20 @@ def handle_callback(cq: dict) -> None:
     chat_id = str(cq["message"]["chat"]["id"])
     mid     = cq["message"]["message_id"]
     cb_id   = cq["id"]
+    if cd.startswith("update:"):
+        if (cq["message"]["chat"].get("type") != "private"
+                or not re.fullmatch(r"[1-9][0-9]{0,18}", chat_id)
+                or str(cq.get("from", {}).get("id")) != chat_id
+                or str(_load(ADMIN_FILE, "")) != chat_id):
+            answer_callback(cb_id, "Только в личном чате администратора из update_admin.json")
+            return
+        answer_callback(cb_id, "Проверяю версию…")
+        try:
+            update_action(chat_id, mid, cd)
+        except Exception as exc:
+            log.error("Ошибка обновления: %s", type(exc).__name__)
+            send_message(chat_id, "Не удалось обновить бота. Проверьте журнал и /about.")
+        return
     answer_text = ""
     try:
         if cd.startswith("card:"):
@@ -1549,6 +1626,9 @@ def ssh_journal(since):
         reader.close()
 
 
+SSH_SUCCESS = ("Accepted ", "pam_unix(sshd:session): session opened")
+
+
 def ssh_outcome(info, events):
     # Дочерний процесс разделения привилегий пишет в журнал через родителя.
     pids = [info["pid"]]
@@ -1556,7 +1636,7 @@ def ssh_outcome(info, events):
         pids.append(info["ssh_parent"])
     messages = [msg for pid in pids for ts, msg in events.get(pid, ())
                 if ts >= info["ssh_start"] - 0.1]
-    if any(m.startswith(("Accepted ", "pam_unix(sshd:session): session opened")) for m in messages):
+    if any(m.startswith(SSH_SUCCESS) for m in messages):
         return "accepted"
     if any(m.endswith(" [preauth]") and m.startswith((
             "Disconnected from ", "Received disconnect from ", "Connection closed by ",
@@ -1566,7 +1646,7 @@ def ssh_outcome(info, events):
     return "unknown"
 
 
-def resolve_ssh(waiting, now):
+def resolve_ssh(waiting, now, seen=None):
     if not waiting:
         return []
     try:
@@ -1574,12 +1654,27 @@ def resolve_ssh(waiting, now):
     except (ImportError, OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
         log.warning("Журнал SSH недоступен: %s", type(exc).__name__)
         events = None
+    if seen is None:
+        seen = {}
+    for key in list(seen):
+        if seen[key] < now - 120:
+            del seen[key]
     ready, keep = [], []
     for info in waiting:
         result = ssh_outcome(info, events or {})
         if result != "accepted":
             if result == "unknown" and now - info["ssh_seen"] < 45:
                 keep.append(info)
+            continue
+        # Два процесса могут ссылаться на одну запись об успешном входе.
+        pids = [info["pid"]]
+        if info["username"] == "sshd" and info.get("ssh_parent"):
+            pids.append(info["ssh_parent"])
+        keys = {(pid, ts) for pid in pids for ts, msg in events.get(pid, ())
+                if ts >= info["ssh_start"] - 0.1 and msg.startswith(SSH_SUCCESS)}
+        duplicate = any(key in seen for key in keys)
+        seen.update(dict.fromkeys(keys, now))
+        if duplicate:
             continue
         info["ssh_result"] = result
         ready.append(info)
@@ -1592,6 +1687,7 @@ def process_monitor() -> None:
     log.info("🔍 Process monitor started, known pids: %d", len(known_pids))
     save_counter = 0
     waiting = []
+    seen_ssh = {}
     while not stop_event.is_set():
         try:
             current   = set()
@@ -1603,7 +1699,7 @@ def process_monitor() -> None:
             known_pids = current
 
             ready = []
-            filter_ssh = _load(ssh_noise_file(), False) is True
+            filter_ssh = _load(ssh_noise_file(), True) is True
             for proc in new_procs:
                 info = get_proc_info(proc)
                 if not info:
@@ -1616,7 +1712,7 @@ def process_monitor() -> None:
                         waiting.append(info)
                         continue
                 ready.append(info)
-            ready.extend(resolve_ssh(waiting, time.time()))
+            ready.extend(resolve_ssh(waiting, time.time(), seen_ssh))
             for info in ready:
                 for cid in list(active_users):
                     if not should_notify(info, cid):
