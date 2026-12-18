@@ -283,3 +283,28 @@ class ReleaseTests(unittest.TestCase):
             post.return_value.json.return_value = dict(ok=True, result={"message_id": 1})
             bot.cmd_start("1", "test")
             self.assertEqual(post.call_count, 2)
+
+    def test_menu_navigation(self):
+        for keyboard in (bot.kb_process, bot.kb_process_compact):
+            button = keyboard("sshd")["inline_keyboard"][-1][0]
+            self.assertEqual(button["text"], "🏠 Главное меню")
+            with patch.object(bot, "send_message") as send:
+                bot._dispatch_callback(button["callback_data"], "1", 42)
+                send.assert_called_once_with("1", "🏠 <b>Главное меню</b>", markup=bot.kb_main())
+        with patch.object(bot, "_tg") as tg:
+            bot.send_message("1", "test")
+            self.assertEqual(tg.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "menu_main")
+            bot.send_message("1", "menu", markup=bot.kb_main())
+            self.assertEqual(tg.call_args.kwargs["reply_markup"], bot.kb_main())
+
+    def test_register_menu(self):
+        other = {"command": "status", "description": "Status"}
+        with patch.object(bot, "_tg", return_value=[other]) as tg:
+            bot.register_menu()
+            commands = tg.call_args.kwargs["commands"]
+            self.assertEqual(commands[0]["command"], "menu")
+            self.assertEqual(commands[1:], [other])
+            tg.reset_mock()
+            tg.return_value = commands
+            bot.register_menu()
+            tg.assert_called_once_with("getMyCommands")

@@ -213,8 +213,15 @@ def send_message(chat_id: str, text: str,
     if str(chat_id) in blocked_chats:
         return None
     params = dict(chat_id=chat_id, text=text, parse_mode=parse_mode)
-    if markup:
-        params["reply_markup"] = markup
+    if markup is None:
+        markup = {"inline_keyboard": []}
+    if "inline_keyboard" in markup:
+        rows = markup["inline_keyboard"]
+        if not any(btn.get("callback_data") in ("menu_main", "menu_open", "do_stop")
+                   for row in rows for btn in row):
+            markup = {**markup, "inline_keyboard": rows + [
+                [{"text": "🏠 Главное меню", "callback_data": "menu_main"}]]}
+    params["reply_markup"] = markup
     if edit_id:
         params["message_id"] = edit_id
         res = _tg("editMessageText", **params)
@@ -257,7 +264,7 @@ def get_updates(offset: int, timeout: int = 30) -> List[Dict]:
 # ─────────────────────────────────────────────
 #  МЕНЮ / КЛАВИАТУРЫ
 # ─────────────────────────────────────────────
-VERSION = "2.8.1"
+VERSION = "2.8.2"
 REPO = "https://github.com/dictovod/process-monitor"
 VERSION_URL = "https://raw.githubusercontent.com/dictovod/process-monitor/main/VERSION"
 UPDATE_STATE = os.path.join(BASE_DIR, "update_notice.json")
@@ -389,6 +396,16 @@ def update_checker():
             latest_version = None
             log.warning("Проверка обновлений: %s", type(exc).__name__)
         stop_event.wait(12 * 3600)
+
+
+def register_menu():
+    commands = _tg("getMyCommands")
+    if not isinstance(commands, list):
+        return
+    menu = {"command": "menu", "description": "🏠 Главное меню"}
+    updated = [menu] + [item for item in commands if item["command"] != "menu"]
+    if updated != commands and len(updated) <= 100:
+        _tg("setMyCommands", commands=updated)
 
 
 def kb_main() -> dict:
@@ -570,8 +587,7 @@ def kb_process(name: str, compact=False, scenario=None) -> dict:
     if scenario == "netdata_qos":
         rows.insert(0, scenario_button(False))
     rows.append(noise_row())
-    if not compact:
-        rows.append([{"text": "🏠 Главное меню", "callback_data": "menu_main"}])
+    rows.append([{"text": "🏠 Главное меню", "callback_data": "menu_open"}])
     return {"inline_keyboard": rows}
 
 
@@ -1245,7 +1261,9 @@ def _dispatch_callback(cd: str, cid: str, mid: int) -> None:
             return
         prefix = {"top": "pstat_", "del": f"rm_{kind}_", "maskdel": f"rmmask_{kind}_"}
         cd = prefix[action] + item
-    if cd == "menu_main":
+    if cd == "menu_open":
+        send_message(cid, "🏠 <b>Главное меню</b>", markup=kb_main())
+    elif cd == "menu_main":
         send_message(cid, "🏠 <b>Главное меню</b>", markup=kb_main(), edit_id=mid)
 
     elif cd in ("scenario", "qos_hide", "qos_show"):
@@ -1838,6 +1856,7 @@ def main() -> None:
 
     threads = [
         Thread(target=setup_fail2ban, name="Fail2banSetup", daemon=True),
+        Thread(target=register_menu, name="TelegramMenu", daemon=True),
         Thread(target=update_checker,      name="UpdateChecker",  daemon=True),
         Thread(target=bot_listener,        name="BotListener",    daemon=True),
         Thread(target=notification_flusher, name="Flusher",        daemon=True),
