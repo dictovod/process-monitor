@@ -10,6 +10,51 @@ with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, MONITOR_DAT
 
 
 class ProcessCards(unittest.TestCase):
+    def test_certificate_filter(self):
+        from unittest.mock import Mock
+        import hashlib
+        proc = Mock(pid=77)
+        proc.name.return_value = "certbot"
+        proc.username.return_value = "root"
+        proc.exe.return_value = "/usr/bin/python3.11"
+        proc.cmdline.return_value = ["python3", "/opt/certbot", "renew", "--quiet"]
+        job = dict(script="/opt/certbot", python="python3", args=["--quiet"],
+                   unit="renew.service", sha256=hashlib.sha256(b"script").hexdigest())
+        with patch.object(bot, "CERTIFICATE_JOBS", {"certbot": job}), patch.object(
+                bot.Path, "read_bytes", return_value=b"script"), patch.object(
+                bot.Path, "read_text", return_value="0::/system.slice/renew.service") as cg:
+            self.assertTrue(bot.scheduled_certificate_check(proc))
+            cg.return_value = "0::/user.slice"
+            self.assertFalse(bot.scheduled_certificate_check(proc))
+            cg.return_value = "0::/system.slice/renew.service"
+            job["sha256"] = "changed"
+            self.assertFalse(bot.scheduled_certificate_check(proc))
+        self.assertFalse(bot.scheduled_certificate_check(proc))
+        self.assertFalse(bot.should_notify({"certificate_job": True}, "1"))
+
+    def test_summary(self):
+        item = dict(name="sh", exe="/usr/bin/dash", username="root", pid=42,
+                    create_time="03:00", verification=bot.VERIFIED_FILE, cpu=0, memory_mb=1)
+        with patch.object(bot, "send_message") as send:
+            bot.send_batch("1", [item, dict(item, name="curl", exe="/usr/bin/curl"),
+                                 dict(item, verification="unverified")])
+        self.assertEqual(send.call_count, 2)
+        self.assertIn("unverified", send.call_args_list[0].args[1])
+        self.assertIn("Сетевой запрос", send.call_args.args[1])
+        self.assertIn("<b>sh</b>", send.call_args.args[1])
+
+    def test_ssh_cards(self):
+        item = dict(name="sshd", exe="/usr/sbin/sshd", username="root", pid=42,
+                    create_time="03:00", ssh_start=100, ssh_seen=101)
+        events = {42: [(101, "Accepted publickey for alice from 2001:db8::1 port 22 ssh2 SECRET")]}
+        with patch.object(bot, "ssh_journal", return_value=events):
+            ready = bot.resolve_ssh([item], 110)
+        with patch.object(bot, "send_message") as send:
+            bot.send_batch("1", ready + [dict(ready[0], pid=43)])
+        self.assertEqual(send.call_count, 2)
+        self.assertIn("alice · 2001:db8::1 · ключ", send.call_args.args[1])
+        self.assertNotIn("SECRET", send.call_args.args[1])
+
     def test_descriptions(self):
         for name in ("lightdm", "(sd-pam)", "pulseaudio", "lightdm-gtk-greeter",
                      "at-spi-bus-launcher", "at-spi2-registryd"):
@@ -237,6 +282,8 @@ class ReleaseTests(unittest.TestCase):
         from pathlib import Path
         with tempfile.TemporaryDirectory() as folder, patch.object(bot, "save_all"), patch.object(bot.requests, "get") as get, patch.object(bot.os, "execv") as restart, patch.object(bot, "TELEGRAM_TOKEN", "test-token"):
             path = Path(folder) / "monitor.py"
+            config = path.parent / "certificate_jobs.json"
+            config.write_bytes(b'{"acme":{}}')
             path.write_bytes(b"old")
             with patch.object(bot, "__file__", str(path)):
                 src = b'VERSION = "3.0.0"\nTELEGRAM_TOKEN = "placeholder"\n'
@@ -251,6 +298,7 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), b"old")
                 restart.side_effect = None
                 bot.install_version("3.0.0")
+                self.assertEqual(config.read_bytes(), b'{"acme":{}}')
                 self.assertIn(b'"test-token"', path.read_bytes())
                 self.assertEqual(path.with_suffix(".py.bak").read_bytes(), b"old")
 

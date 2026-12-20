@@ -264,7 +264,7 @@ def get_updates(offset: int, timeout: int = 30) -> List[Dict]:
 # ─────────────────────────────────────────────
 #  МЕНЮ / КЛАВИАТУРЫ
 # ─────────────────────────────────────────────
-VERSION = "2.8.2"
+VERSION = "2.9.0"
 REPO = "https://github.com/dictovod/process-monitor"
 VERSION_URL = "https://raw.githubusercontent.com/dictovod/process-monitor/main/VERSION"
 UPDATE_STATE = os.path.join(BASE_DIR, "update_notice.json")
@@ -625,7 +625,20 @@ def kb_status() -> dict:
 #  ФОРМАТИРОВАНИЕ
 # ─────────────────────────────────────────────
 # Название даёт подсказку о назначении, но не подтверждает подлинность файла.
+TASKS = {
+    "sh": ("dash", "Командная оболочка. Задача неизвестна."),
+    "acme.sh": ("bash", "Возможная проверка TLS-сертификатов. Сам скрипт не проверен."),
+    "certbot": ("python3.11", "Работа с TLS-сертификатами. Сам скрипт не проверен."),
+    "curl": ("curl", "Сетевой запрос. Адрес неизвестен."),
+    "sleep": ("sleep", "Пауза в выполнении задачи."),
+    "logrotate": ("logrotate", "Архивирование и смена журналов."),
+    "invoke-rc.d": ("dash", "Управление службой. Сам скрипт не проверен."),
+    "mandb": ("mandb", "Обновление индекса справки Linux."),
+    "btop": ("btop", "Просмотр нагрузки и процессов сервера."),
+}
+
 PROCESS_GUIDE = {
+    **{name: task[1] for name, task in TASKS.items()},
     "lightdm": "Управляет графическим входом и запускает рабочий стол.",
     "lightdm-gtk-greeter": "Показывает окно входа, где выбирают пользователя и вводят пароль.",
     "(sd-pam)": "Помогает systemd закрыть сеанс PAM после завершения службы.",
@@ -739,12 +752,14 @@ def process_hint(info: Dict) -> str:
     name, path = info["name"], info["exe"]
     description = PROCESS_GUIDE.get(name, "В справочнике нет описания. Уточните, какая служба запустила файл.")
     binary = "systemd" if name == "(sd-pam)" else name
+    if name in TASKS and path in ("/usr/bin/" + TASKS[name][0], "/usr/sbin/" + TASKS[name][0]):
+        return description
     if not path or path == "N/A":
         label = "❔ Путь недоступен"
     elif path.startswith(("/tmp/", "/var/tmp/", "/dev/shm/")):
         label = "⚠️ Проверьте запуск из временной папки"
     elif name not in PROCESS_GUIDE:
-        label = "❔ Неизвестное имя"
+        label = "❔ Имени нет в справочнике бота"
     elif path.rsplit("/", 1)[-1] != binary:
         label = "⚠️ Имя процесса отличается от имени файла"
     elif not path.startswith(("/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/libexec/",
@@ -841,6 +856,10 @@ def scenario_report(cid):
 
 
 def fmt_process(info: Dict, count: int = 1) -> str:
+    if info.get("ssh_result") == "accepted":
+        detail = info.get("ssh_detail", "Нет данных об учётной записи и IP")
+        return (f"🔑 <b>sshd</b> · Успешный вход по SSH\n{escape(detail)}\n"
+                f"Запуск sshd · {info['create_time']} (сервер) · PID {info['pid']}")
     title = escape(info["name"])
     repeat = f" × {count} (показан один)" if count > 1 else ""
     path = escape((info["exe"] or "N/A")[:240])
@@ -859,6 +878,37 @@ def process_groups(procs: List[Dict]) -> list:
     for proc in procs:
         groups[proc["name"], proc["exe"], proc["username"], proc.get("verification"), proc.get("scenario"), proc.get("ssh_result")].append(proc)
     return list(groups.values())
+
+def send_batch(cid, procs):
+    summary = []
+    for group in process_groups(procs):
+        proc = group[0]
+        name = proc["name"]
+        if proc.get("ssh_result") == "accepted":
+            for event in group:
+                send_message(cid, fmt_process(event), markup=kb_process_compact(name))
+        elif (name in TASKS and not proc.get("scenario")
+              and proc["exe"] in ("/usr/bin/" + TASKS[name][0], "/usr/sbin/" + TASKS[name][0])
+              and proc.get("verification", "").endswith(VERIFIED_FILE)):
+            summary.append(group)
+        else:
+            send_message(cid, fmt_process(proc, len(group)),
+                         markup=kb_process(name, scenario=proc.get("scenario")))
+    for start in range(0, len(summary), 8):
+        batch = summary[start:start + 8]
+        lines = ["Запуски за период · время сервера"]
+        rows = []
+        for group in batch:
+            proc = group[0]
+            name = proc["name"]
+            lines.append(f"{proc['create_time']} · <b>{name}</b> × {len(group)} · "
+                         f"{escape(proc['username'][:100])} · PID {proc['pid']} (первый)\n"
+                         f"{TASKS[name][1]} Файл · {proc['exe']}")
+            rows.append([{"text": "Статистика · " + name, "callback_data": "card:stats:" + name_id(name)}])
+        lines.append("Файлы совпадают с данными dpkg. Связь между запусками не установлена.")
+        rows.append([{"text": "🏠 Главное меню", "callback_data": "menu_open"}])
+        send_message(cid, "\n\n".join(lines), markup={"inline_keyboard": rows})
+
 
 def public_addresses():
     addresses = set()
@@ -959,6 +1009,50 @@ def fmt_masks(mask_type: str) -> str:
 # ─────────────────────────────────────────────
 #  ЛОГИКА ПРОЦЕССОВ
 # ─────────────────────────────────────────────
+CERTIFICATE_JOBS = _load(os.path.join(BASE_DIR, "certificate_jobs.json"), {})
+
+
+def scheduled_certificate_check(proc):
+    """Match explicitly configured renewal jobs only. Missing evidence keeps notifications enabled."""
+    paths = {"sh": "/usr/bin/dash", "acme.sh": "/usr/bin/bash",
+             "bash": "/usr/bin/bash", "curl": "/usr/bin/curl",
+             "sleep": "/usr/bin/sleep", "certbot": "/usr/bin/python3.11"}
+    if not isinstance(CERTIFICATE_JOBS, dict) or not CERTIFICATE_JOBS:
+        return False
+    try:
+        if proc.name() not in paths or proc.exe() != paths[proc.name()] or proc.username() != "root":
+            return False
+        if proc.name() == "certbot":
+            job = CERTIFICATE_JOBS["certbot"]
+            cert = job["script"]
+            return (proc.cmdline() == [job["python"], cert, "renew", *job["args"]]
+                    and "0::/system.slice/" + job["unit"] in
+                    Path(f"/proc/{proc.pid}/cgroup").read_text().splitlines()
+                    and hashlib.sha256(Path(cert).read_bytes()).hexdigest() == job["sha256"])
+        job = CERTIFICATE_JOBS["acme"]
+        home = job["home"]
+        acme = home + "/acme.sh"
+        cron = job["cron"]
+        node = proc
+        matched = False
+        for depth in range(10):
+            if not node or node.username() != "root":
+                return False
+            args = node.cmdline()
+            if node.exe() == "/usr/bin/dash" and args == ["/bin/sh", "-c", cron]:
+                parent = node.parent()
+                return bool((matched or depth == 0) and parent and parent.exe() == "/usr/sbin/cron"
+                            and parent.username() == "root" and
+                            hashlib.sha256(Path(acme).read_bytes()).hexdigest()
+                            == job["sha256"])
+            if node.exe() == "/usr/bin/bash" and args == ["/usr/bin/bash", acme, "--cron", "--home", home]:
+                matched = True
+            node = node.parent()
+    except (OSError, psutil.Error, ValueError, KeyError, TypeError):
+        pass
+    return False
+
+
 def get_proc_info(proc: psutil.Process) -> Optional[Dict]:
     try:
         with proc.oneshot():
@@ -967,6 +1061,7 @@ def get_proc_info(proc: psutil.Process) -> Optional[Dict]:
                 "ssh_parent": proc.ppid() if name == "sshd" else None,
                 "ssh_start": proc.create_time() if name == "sshd" else None,
                 "scenario": bash_scenario(proc) if name == "bash" else None,
+                "certificate_job": scheduled_certificate_check(proc),
                 "pid":        proc.pid,
                 "name":       name,
                 "exe":        proc.exe() or "N/A",
@@ -980,6 +1075,8 @@ def get_proc_info(proc: psutil.Process) -> Optional[Dict]:
         return None
 
 def should_notify(info: Dict, cid: str) -> bool:
+    if info.get("certificate_job"):
+        return False
     s    = get_settings(cid)
     name = info["name"]
 
@@ -1644,14 +1741,7 @@ def notification_flusher() -> None:
                                 continue
                         except Exception:
                             pass
-                    if len(procs) == 1:
-                        send_message(cid, fmt_process(procs[0]),
-                                     markup=kb_process(procs[0]["name"], scenario=procs[0].get("scenario")))
-                    else:
-                        for group in process_groups(procs):
-                            proc = group[0]
-                            send_message(cid, fmt_process(proc, len(group)),
-                                         markup=kb_process_compact(proc["name"], proc.get("scenario")))
+                    send_batch(cid, procs)
                     pending[cid].clear()
         except Exception as e:
             log.error("Flusher error: %s", e)
@@ -1726,6 +1816,22 @@ def resolve_ssh(waiting, now, seen=None):
         seen.update(dict.fromkeys(keys, now))
         if duplicate:
             continue
+        for pid in pids:
+            for ts, msg in events.get(pid, ()):
+                if ts < info["ssh_start"] - 0.1:
+                    continue
+                match = re.match(r"Accepted ([\w@./-]+) for ([^ ]+) from ([^ ]+) port [0-9]+", msg)
+                if match:
+                    method, user, addr = match.groups()
+                    try:
+                        addr = ipaddress.ip_address(addr)
+                    except ValueError:
+                        continue
+                    method = {"publickey": "ключ", "password": "пароль"}.get(method, method)
+                    info["ssh_detail"] = f"{user[:100]} · {addr} · {method[:50]}"
+                    break
+            if "ssh_detail" in info:
+                break
         info["ssh_result"] = result
         ready.append(info)
     waiting[:] = keep

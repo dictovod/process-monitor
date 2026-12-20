@@ -2,7 +2,7 @@
 
 <div align="center">
 
-**[Версия 2.8.2](CHANGELOG.md)** · **[Установка](#установка)** · **[Команды](#команды)** · **[Обновление](#обновление)** · **[Сообщить об ошибке](https://github.com/dictovod/process-monitor/issues/new)**
+**[Версия 2.9.0](CHANGELOG.md)** · **[Установка](#установка)** · **[Команды](#команды)** · **[Обновление](#обновление)** · **[Сообщить об ошибке](https://github.com/dictovod/process-monitor/issues/new)**
 
 </div>
 
@@ -237,3 +237,26 @@ python -m unittest -v
 ```
 
 При выпуске новой версии синхронизируйте [VERSION](VERSION), константу `VERSION` в [monitor_server.py](monitor_server.py), номер версии в README и [историю изменений](CHANGELOG.md).
+
+## Плановые проверки сертификатов
+
+По умолчанию фильтр выключен. Для включения создайте файл `certificate_jobs.json` в каталоге данных бота (по умолчанию `/root/Desktop/process-monitor`) и перезапустите службу. Обновление заменяет скрипт и сохраняет этот файл. Можно указать только одно задание. Пример для Debian с systemd и cgroup v2
+
+```json
+{
+  "acme": {
+    "home": "/opt/acme",
+    "cron": "/opt/acme/acme.sh --cron --home /opt/acme",
+    "sha256": "<SHA-256 файла /opt/acme/acme.sh>"
+  },
+  "certbot": {
+    "script": "/opt/certbot/bin/certbot",
+    "python": "/opt/certbot/bin/python3",
+    "args": ["--quiet"],
+    "unit": "certbot.service",
+    "sha256": "<SHA-256 файла /opt/certbot/bin/certbot>"
+  }
+}
+```
+
+Укажите точную команду cron без полей расписания и аргументы после `certbot renew`. Для acme.sh проверяется цепочка родительских процессов до cron, для Certbot — группа службы. Фильтр скрывает сообщения о запуске независимо от результата продления. При изменении файла уведомления вернутся. Перед заменой контрольной суммы проверьте новую версию. В репозиторий локальный файл добавлять не нужно.
