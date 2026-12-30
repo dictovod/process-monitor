@@ -264,7 +264,7 @@ def get_updates(offset: int, timeout: int = 30) -> List[Dict]:
 # ─────────────────────────────────────────────
 #  МЕНЮ / КЛАВИАТУРЫ
 # ─────────────────────────────────────────────
-VERSION = "2.9.0"
+VERSION = "2.9.1"
 REPO = "https://github.com/dictovod/process-monitor"
 VERSION_URL = "https://raw.githubusercontent.com/dictovod/process-monitor/main/VERSION"
 UPDATE_STATE = os.path.join(BASE_DIR, "update_notice.json")
@@ -1822,6 +1822,7 @@ def resolve_ssh(waiting, now, seen=None):
                     continue
                 match = re.match(r"Accepted ([\w@./-]+) for ([^ ]+) from ([^ ]+) port [0-9]+", msg)
                 if match:
+                    info["ssh_accept"] = msg
                     method, user, addr = match.groups()
                     try:
                         addr = ipaddress.ip_address(addr)
@@ -1838,12 +1839,50 @@ def resolve_ssh(waiting, now, seen=None):
     return ready
 
 
+def matches_ssh_job(message, job):
+    match = re.fullmatch(
+        r"Accepted publickey for (\S+) from (\S+) port \d+ ssh2: \S+ (SHA256:[A-Za-z0-9+/]{43})",
+        message)
+    return bool(match and isinstance(job, dict)
+                and match.groups() == (job.get("user"), job.get("address"), job.get("fingerprint"))
+                and job["user"] not in ("root", "sshd"))
+
+
+def filter_ssh_job(items, job, now, last):
+    if not isinstance(job, dict) or not job.get("user"):
+        return items, last
+    ready = []
+    for item in items:
+        if (item.get("name") != "sshd" or item.get("exe") != "/usr/sbin/sshd"
+                or not item.get("verification", "").endswith(VERIFIED_FILE)):
+            ready.append(item)
+            continue
+        if matches_ssh_job(item.get("ssh_accept", ""), job):
+            if last is not None and 0 <= now - last < 86400:
+                continue
+            last = now
+        elif item.get("username") == job["user"] and item.get("ssh_parent"):
+            # The session child starts just after the parent authenticates.
+            start = item["ssh_start"]
+            try:
+                events = ssh_journal(start - 5)
+                if any(start - 5 <= ts <= start + 0.1 and matches_ssh_job(msg, job)
+                       for ts, msg in events.get(item["ssh_parent"], ())):
+                    continue
+            except (ImportError, OSError, ValueError, RuntimeError, KeyError, TypeError):
+                pass
+        ready.append(item)
+    return ready, last
+
+
 def process_monitor() -> None:
     global known_pids
     log.info("🔍 Process monitor started, known pids: %d", len(known_pids))
     save_counter = 0
     waiting = []
     seen_ssh = {}
+    job = _load(Path(BASE_DIR) / "ssh_job.json", {})
+    last_job = None
     while not stop_event.is_set():
         try:
             current   = set()
@@ -1861,6 +1900,9 @@ def process_monitor() -> None:
                 if not info:
                     continue
                 if (filter_ssh and info["name"] == "sshd" and info["exe"] == "/usr/sbin/sshd"
+                        and isinstance(job, dict) and info["username"] == job.get("user")):
+                    info["verification"] = verify_executable(info["pid"], info["exe"])
+                if (filter_ssh and info["name"] == "sshd" and info["exe"] == "/usr/sbin/sshd"
                         and info["username"] in ("root", "sshd")):
                     info["ssh_seen"] = time.time()
                     info["verification"] = verify_executable(info["pid"], info["exe"])
@@ -1869,6 +1911,8 @@ def process_monitor() -> None:
                         continue
                 ready.append(info)
             ready.extend(resolve_ssh(waiting, time.time(), seen_ssh))
+            if filter_ssh:
+                ready, last_job = filter_ssh_job(ready, job, time.monotonic(), last_job)
             for info in ready:
                 for cid in list(active_users):
                     if not should_notify(info, cid):

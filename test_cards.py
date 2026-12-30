@@ -10,6 +10,24 @@ with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, MONITOR_DAT
 
 
 class ProcessCards(unittest.TestCase):
+    def test_ssh_job(self):
+        job = dict(user="reports", address="192.0.2.1", fingerprint="SHA256:" + "A"*43)
+        msg = "Accepted publickey for reports from 192.0.2.1 port 22 ssh2: ED25519 " + job["fingerprint"]
+        item = dict(name="sshd", exe="/usr/sbin/sshd", username="root",
+                    verification=bot.VERIFIED_FILE, ssh_accept=msg)
+        self.assertEqual(bot.filter_ssh_job([item, item], job, 10, None), ([item], 10))
+        self.assertEqual(bot.filter_ssh_job([item], job, 86410, 10), ([item], 86410))
+        for field in job:
+            rule = dict(job, **{field: "different"})
+            self.assertEqual(bot.filter_ssh_job([item], rule, 11, 10), ([item], 10))
+        for other in (dict(item, verification="unknown"), dict(item, ssh_accept="Accepted password")):
+            self.assertEqual(bot.filter_ssh_job([other], job, 11, 10), ([other], 10))
+        child = dict(item, username="reports", ssh_parent=12, ssh_start=20, ssh_accept="")
+        with patch.object(bot, "ssh_journal", return_value={12: [(19, msg)]}) as journal:
+            self.assertEqual(bot.filter_ssh_job([child], job, 21, 10), ([], 10))
+            journal.side_effect = OSError()
+            self.assertEqual(bot.filter_ssh_job([child], job, 21, 10), ([child], 10))
+
     def test_certificate_filter(self):
         from unittest.mock import Mock
         import hashlib
