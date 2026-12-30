@@ -2,7 +2,7 @@
 
 <div align="center">
 
-**[Версия 2.9.1](CHANGELOG.md)** · **[Установка](#установка)** · **[Команды](#команды)** · **[Обновление](#обновление)** · **[Сообщить об ошибке](https://github.com/dictovod/process-monitor/issues/new)**
+**[Версия 2.9.2](CHANGELOG.md)** · **[Установка](#установка)** · **[Команды](#команды)** · **[Обновление](#обновление)** · **[Сообщить об ошибке](https://github.com/dictovod/process-monitor/issues/new)**
 
 </div>
 

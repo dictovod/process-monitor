@@ -264,7 +264,7 @@ def get_updates(offset: int, timeout: int = 30) -> List[Dict]:
 # ─────────────────────────────────────────────
 #  МЕНЮ / КЛАВИАТУРЫ
 # ─────────────────────────────────────────────
-VERSION = "2.9.1"
+VERSION = "2.9.2"
 REPO = "https://github.com/dictovod/process-monitor"
 VERSION_URL = "https://raw.githubusercontent.com/dictovod/process-monitor/main/VERSION"
 UPDATE_STATE = os.path.join(BASE_DIR, "update_notice.json")
@@ -1862,11 +1862,12 @@ def filter_ssh_job(items, job, now, last):
                 continue
             last = now
         elif item.get("username") == job["user"] and item.get("ssh_parent"):
-            # The session child starts just after the parent authenticates.
+            # psutil derives start time from boot time. It can lag journal wall time.
             start = item["ssh_start"]
+            tolerance = 5
             try:
-                events = ssh_journal(start - 5)
-                if any(start - 5 <= ts <= start + 0.1 and matches_ssh_job(msg, job)
+                events = ssh_journal(start - tolerance)
+                if any(abs(ts - start) <= tolerance and matches_ssh_job(msg, job)
                        for ts, msg in events.get(item["ssh_parent"], ())):
                     continue
             except (ImportError, OSError, ValueError, RuntimeError, KeyError, TypeError):

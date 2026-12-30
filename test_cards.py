@@ -28,6 +28,25 @@ class ProcessCards(unittest.TestCase):
             journal.side_effect = OSError()
             self.assertEqual(bot.filter_ssh_job([child], job, 21, 10), ([child], 10))
 
+    def test_ssh_child_clock_skew(self):
+        job = dict(user="reports", address="192.0.2.1", fingerprint="SHA256:" + "A"*43)
+        msg = "Accepted publickey for reports from 192.0.2.1 port 22 ssh2: ED25519 " + job["fingerprint"]
+        child = dict(name="sshd", exe="/usr/sbin/sshd", username="reports",
+                     verification=bot.VERIFIED_FILE, ssh_parent=12, ssh_start=100)
+        def visible(delta, message=msg, parent=12, item=child):
+            with patch.object(bot, "ssh_journal", return_value={parent: [(100+delta, message)]}):
+                return bot.filter_ssh_job([item], job, 110, None)[0]
+        for offset in (1.199749, 1.142194, 1.183676, -5, 5):
+            self.assertFalse(visible(offset))
+        for offset in (-5.01, 5.01):
+            self.assertTrue(visible(offset))
+        for original in ("reports", "192.0.2.1", "A"*43, "publickey"):
+            self.assertTrue(visible(1, msg.replace(original, "B"*len(original))))
+        self.assertTrue(visible(1, parent=13))
+        self.assertTrue(visible(1, item=dict(child, username="root")))
+        self.assertTrue(visible(1, item=dict(child, verification="unknown")))
+        self.assertTrue(visible(1, item=dict(child, exe="/tmp/sshd")))
+
     def test_certificate_filter(self):
         from unittest.mock import Mock
         import hashlib
